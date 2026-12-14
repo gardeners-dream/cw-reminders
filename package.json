@@ -1,7 +1,7 @@
 {
   "name": "sticky-reminders",
   "productName": "Sticky Reminders",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Hourly sticky-note reminders for your desktop, which Claude can add to.",
   "main": "src/main.js",
   "author": "Sticky Reminders",

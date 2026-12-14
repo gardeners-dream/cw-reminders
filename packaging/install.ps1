@@ -26,7 +26,7 @@ foreach ($dir in @([Environment]::GetFolderPath('Programs'), [Environment]::GetF
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StickyReminders'
 New-Item -Path $key -Force | Out-Null
 Set-ItemProperty $key DisplayName $name
-Set-ItemProperty $key DisplayVersion '1.0.0'
+Set-ItemProperty $key DisplayVersion '1.0.1'
 Set-ItemProperty $key Publisher $name
 Set-ItemProperty $key DisplayIcon "$exe,0"
 Set-ItemProperty $key InstallLocation $dest

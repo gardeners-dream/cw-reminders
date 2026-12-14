@@ -2,7 +2,8 @@
 const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, nativeTheme, globalShortcut, dialog, shell, clipboard } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const core = require('./core');
+// Installed: core.js ships once, next to the Claude add-on in resources/mcp (the packager leaves it out of the app archive).
+const core = require(app.isPackaged ? path.join(process.resourcesPath, 'mcp', 'core.js') : './core');
 
 app.setName(core.APP_DIR_NAME);
 app.setPath('userData', path.join(app.getPath('appData'), core.APP_DIR_NAME));
