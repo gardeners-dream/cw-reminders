@@ -1,0 +1,63 @@
+{
+  "name": "sticky-reminders",
+  "productName": "Sticky Reminders",
+  "version": "1.0.0",
+  "description": "Hourly sticky-note reminders for your desktop, which Claude can add to.",
+  "main": "src/main.js",
+  "author": "Sticky Reminders",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/core.test.js && node test/mcp.test.js",
+    "dist": "electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "com.stickyreminders.app",
+    "productName": "Sticky Reminders",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "src/core.js",
+        "to": "mcp/core.js"
+      },
+      {
+        "from": "src/mcp-server.js",
+        "to": "mcp/mcp-server.js"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "runAfterFinish": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Sticky Reminders",
+      "artifactName": "Sticky-Reminders-Setup-${version}.exe",
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

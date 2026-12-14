@@ -1,0 +1,37 @@
+STICKY REMINDERS
+================
+
+Install
+  1. Right-click the zip > Extract All.
+  2. Open the extracted folder and double-click  Install.cmd
+     (If Windows says "Windows protected your PC", click More info > Run anyway.
+      The app isn't code-signed, which is normal for a personal app.)
+  3. It installs to your user folder (no admin needed), adds Start menu and
+     desktop shortcuts, starts with Windows, and opens in the bottom-right
+     of your main screen.
+
+Use
+  - Type in "New reminder" and press Enter. Start with ! to make it urgent.
+  - Tick the circle to complete. Clock = snooze (1 hour, tomorrow 8:00,
+    next week, or a set time).
+  - Drag a note to reprioritise. Right-click a note to edit, mark urgent,
+    move to top or delete. Ctrl+Z undoes.
+  - Window buttons: corner, tall, centre, full screen (or Ctrl+1..4).
+    Drag the title to move it; it snaps to the nearest of those.
+  - Esc or the - button hides it. It comes back every hour, 8:00 to 17:00,
+    Monday to Friday. Ctrl+Alt+R brings it back at any time.
+  - The tray icon (by the clock) has settings: weekends, sound,
+    always on top, start with Windows, hourly nudge on/off.
+
+Connect Claude
+  Claude Desktop: tray icon > "Connect to Claude Desktop...", then restart
+  Claude Desktop. Then say things like:
+    "Remind me to call the bank at 3pm"
+    "What's on my reminders?"   "Snooze the MOT one until next week"
+  Claude Code: tray icon > "Copy Claude Code command", paste it into a
+  terminal and run it.
+
+Uninstall
+  Settings > Apps > Sticky Reminders > Uninstall
+  (or run Uninstall.cmd in %LOCALAPPDATA%\Programs\Sticky Reminders).
+  Your reminders are kept in %APPDATA%\Sticky Reminders.

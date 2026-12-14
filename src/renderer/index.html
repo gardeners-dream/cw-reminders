@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; script-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sticky Reminders</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="win" id="win">
+ <header class="hd" id="hd">
+  <h1><span>Today</span><small id="sub"></small></h1>
+  <div class="tb" id="tb">
+   <button data-m="corner" title="Corner (Ctrl+1)"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><rect x="10" y="10" width="5" height="4" rx=".8" fill="currentColor" stroke="none"/></svg></button>
+   <button data-m="tall" title="Expand upwards (Ctrl+2)"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><rect x="10" y="5.5" width="5" height="8.5" rx=".8" fill="currentColor" stroke="none"/></svg></button>
+   <button data-m="centre" title="Centre (Ctrl+3)"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><rect x="6.5" y="6.5" width="7" height="7" rx=".8" fill="currentColor" stroke="none"/></svg></button>
+   <button data-m="full" title="Full screen (Ctrl+4)"><svg viewBox="0 0 20 20"><path d="M3 8V3h5M17 8V3h-5M3 12v5h5M17 12v5h-5"/></svg></button>
+   <button class="add" id="bAdd" title="New reminder (N)"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12" stroke-width="2.2"/></svg></button>
+   <button id="bHide" title="Hide (Esc). It comes back on the hour."><svg viewBox="0 0 20 20"><path d="M5 10h10" stroke-width="2"/></svg></button>
+  </div>
+ </header>
+ <div class="banner" id="banner"><span id="bannerText"></span><button id="bannerUndo">Undo</button></div>
+ <main class="body" id="body"></main>
+ <form id="f" autocomplete="off">
+  <span class="chk"></span>
+  <input id="inp" placeholder="New reminder (start with ! for urgent)" aria-label="New reminder" maxlength="300">
+ </form>
+</div>
+<script src="renderer.js"></script>
+</body>
+</html>
