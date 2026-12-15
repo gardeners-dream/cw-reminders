@@ -303,6 +303,7 @@ function fakeApp() {
   await push('nudge', { kind: 'hour', text: "It's 11:00." });
   assert.strictEqual(await banner(), "It's 11:00.");
   await page.click('#bannerText');
+  await page.waitForFunction(() => /^Version 2\.1\.0 of Sticky Reminders is available\./.test(document.querySelector('#bannerText').textContent) && document.querySelector('#banner').classList.contains('show'));
   assert.strictEqual(await banner(), 'Version 2.1.0 of Sticky Reminders is available.InstallLater');
   // "Later" puts it away until tomorrow (the app remembers), but the dot stays
   await page.click('#bannerLater');
@@ -310,6 +311,7 @@ function fakeApp() {
   assert.strictEqual((await calls('update_later')).length, 1);
   await u({ state: 'available', version: '2.1.0', manual: false, laterUntil: Date.now() + 864e5 });
   await push('nudge', { kind: 'hour', text: "It's 12:00." }); await page.click('#bannerText');
+  await page.waitForTimeout(50); // give it the chance to come back (it shouldn't)
   assert.strictEqual(await banner(), '');
   assert.ok(await page.$eval('#bMore', e => e.classList.contains('dot')));
   await page.click('#bMore'); await page.click('.menu [data-c=upd]');
