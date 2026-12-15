@@ -23,9 +23,13 @@ jobs:
         run: |
           V="v$(node -p "require('./package.json').version")"
           echo "tag=$V" >> "$GITHUB_OUTPUT"
-          if gh release view "$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $V already exists; nothing to do."; echo "skip=true" >> "$GITHUB_OUTPUT"
+          ASSETS=$(gh release view "$V" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if echo "$ASSETS" | grep -qx latest.yml; then
+            echo "Release $V is already published; nothing to do."; echo "skip=true" >> "$GITHUB_OUTPUT"
           else
+            if [ -n "$ASSETS" ] || gh release view "$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Removing incomplete release $V"; gh release delete "$V" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            fi
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.ver.outputs.skip == 'false'
@@ -36,14 +40,24 @@ jobs:
       - if: steps.ver.outputs.skip == 'false'
         run: npm test
       - if: steps.ver.outputs.skip == 'false'
-        name: Build and publish ${{ steps.ver.outputs.tag }}
-        run: npx electron-builder --win nsis --x64 --publish always
+        name: Build installer
+        run: npx electron-builder --win nsis --x64 --publish never
+      - if: steps.ver.outputs.skip == 'false'
+        name: Publish release ${{ steps.ver.outputs.tag }}
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - if: steps.ver.outputs.skip == 'false'
+        run: |
+          ls -la dist
+          V="${{ steps.ver.outputs.tag }}"
+          gh release create "$V" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Sticky Reminders ${V#v}" \
+            --notes "Download **Sticky-Reminders-Setup-${V#v}.exe** to install. Installed copies update themselves via Check for updates." \
+            dist/Sticky-Reminders-Setup-*.exe dist/Sticky-Reminders-Setup-*.exe.blockmap dist/latest.yml
+      - if: always() && steps.ver.outputs.skip == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: Sticky-Reminders-Setup
           path: |
             dist/*.exe
             dist/latest.yml
+          if-no-files-found: ignore
