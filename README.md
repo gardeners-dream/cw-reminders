@@ -23,6 +23,8 @@ Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web 
 | `src-tauri/src/update.rs` | Check for updates: reads `latest.yml` from the latest release, downloads the installer, checks its SHA-512, runs it silently |
 | `src-tauri/src/claude.rs` | Claude Desktop settings entry and the Claude Code command |
 | `src-tauri/src/migrate.rs`, `src-tauri/windows/hooks.nsh` | Moving on from version 1.x: the installer removes the old program, the app tidies what it left behind |
+| `src-tauri/src/platform.rs` | The few direct Windows calls: exact window placement, showing without stealing focus, waiting on the inbox folder |
+| `scripts/` | Release helpers: `make-latest-yml.js` writes the update manifest; `windows-check.ps1` installs, updates, measures and uninstalls on a real Windows machine in CI |
 
 Reminders are saved in `%APPDATA%\Sticky Reminders\reminders.json` (the same file and format as version 1). Claude's changes are dropped as small files in `inbox\`, and the app applies them within a couple of seconds. That way the app and Claude never write the same file at once, and Claude can still queue changes while the app is closed.
 
@@ -44,7 +46,9 @@ npm start
 npm test
 ```
 
-`npm test` runs the Rust tests (core logic, the MCP server driven over stdin/stdout, the updater against a local web server, Claude settings, migration) and then `test/ui.test.js`, which drives the interface in Chromium if Playwright is installed.
+`npm test` runs the Rust tests (core logic, the MCP server driven over stdin/stdout, the updater against a local web server, Claude settings, migration) and then `test/ui.test.js`, which drives the interface in Chromium if Playwright is installed. `test/e2e-linux.py` drives the real Linux build on a virtual screen (see the top of that file).
+
+To see where start-up time goes, set the environment variable `STICKY_TRACE` to a file name; the app appends a timeline to it.
 
 ## Releasing an update
 
