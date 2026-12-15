@@ -337,8 +337,10 @@ api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime()
 api.on('ask', q => banner(q.text, { label: q.label, fn: () => call(q.action) }, true));
 setInterval(() => { if (!dragging && !editing && !menu) render(); }, 60000); // keep "next nudge" fresh
 
+// The app hands the page its data as it creates the window (no waiting to ask for it);
+// asking is the fallback.
 const t0 = performance.now();
-api.init().then(i => {
+Promise.resolve(window.__SR_INIT__ || api.init()).then(i => {
   const t1 = performance.now();
   state = i.state; mode = i.mode; upd = i.update; nextAt = i.next;
   render();

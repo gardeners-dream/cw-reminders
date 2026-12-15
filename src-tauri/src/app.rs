@@ -242,6 +242,8 @@ fn create_window(app: &AppHandle) {
         .min_inner_size(320.0, 220.0)
         .inner_size(607.0, 329.0)
         .always_on_top(on_top)
+        // The page gets its data with the window, so it can draw without asking first.
+        .initialization_script(format!("window.__SR_INIT__={};", first_draw(app)))
         // Only the app's own page may load here.
         .on_navigation(|url| matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost"))
         .build();
@@ -803,11 +805,16 @@ fn create_tray(app: &AppHandle) {
 
 /* ---------- what the page can ask for ---------- */
 
+/// Everything the page needs for its first draw.
+fn first_draw(app: &AppHandle) -> Value {
+    let (state, next) = with(app, |i| (i.state.to_value(), core::next_nudge(&i.state.prefs, core::local(core::now_ms())).map(core::to_ms)));
+    json!({ "state": state, "mode": current_mode(app), "update": update_json(app), "next": next })
+}
+
 #[tauri::command]
 fn init(app: AppHandle) -> Value {
     trace::mark("page asked for its data");
-    let (state, next) = with(&app, |i| (i.state.to_value(), core::next_nudge(&i.state.prefs, core::local(core::now_ms())).map(core::to_ms)));
-    json!({ "state": state, "mode": current_mode(&app), "update": update_json(&app), "next": next })
+    first_draw(&app)
 }
 
 /// The page has drawn itself: show the window if someone is waiting for it, and deliver what queued up.
@@ -822,6 +829,8 @@ fn ready(app: AppHandle, timing: Option<Value>) {
     if let (Some(focus), Some(w)) = (show_now, window(&app)) {
         present(&app, &w, focus);
     }
+    // Anything that changed while the page was loading.
+    broadcast(&app);
     for (name, payload) in queued {
         push(&app, &name, payload);
     }

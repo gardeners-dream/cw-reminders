@@ -60,7 +60,14 @@ function fakeApp() {
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   await page.addInitScript(fakeApp);
-  await page.goto('file://' + path.join(__dirname, '..', 'ui', 'index.html'));
+  // Served over http, as in the app (fonts and scripts behave differently from file://).
+  const ui = path.join(__dirname, '..', 'ui'), types = { html: 'text/html', css: 'text/css', js: 'text/javascript', woff2: 'font/woff2' };
+  const server = require('http').createServer((req, res) => {
+    const file = path.join(ui, path.basename(req.url.split('?')[0]) || 'index.html');
+    require('fs').readFile(file, (err, data) => { res.writeHead(err ? 404 : 200, { 'Content-Type': types[file.split('.').pop()] || 'text/plain' }); res.end(err ? '' : data); });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
   const calls = name => page.evaluate(n => window.__fake.calls.filter(c => c[0] === n).map(c => c[1]), name);
   const lastOp = async () => (await calls('act')).pop().op;
   const titles = () => page.$$eval('#act .row b', e => e.map(x => x.textContent));
@@ -231,6 +238,6 @@ function fakeApp() {
   assert.strictEqual(await page.evaluate(() => !document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true }))), true);
 
   assert.deepStrictEqual(errors, []);
-  await browser.close();
+  await browser.close(); server.close();
   console.log('ui: all tests passed');
 })().catch(e => { console.error(e); process.exit(1); });
