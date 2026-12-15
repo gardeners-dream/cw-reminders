@@ -50,6 +50,7 @@ jobs:
         run: gh release download v1.0.2 --repo "$GITHUB_REPOSITORY" --pattern 'Sticky-Reminders-Setup-1.0.2.exe' --dir old || echo "::warning::Could not download 1.0.2; the update-from-1.0.2 check will be skipped"
       - name: Install, update from 1.0.2, measure, uninstall
         shell: pwsh
+        timeout-minutes: 25
         run: |
           $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
           ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt
@@ -77,7 +78,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
       - name: System libraries
-        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev xvfb xdotool imagemagick dbus dbus-x11 python3-pil
       - run: bash scripts/ci-run.sh npm ci
       - run: bash scripts/ci-run.sh cargo test --manifest-path src-tauri/Cargo.toml
       - name: Interface tests
@@ -85,3 +86,18 @@ jobs:
           npm install --no-save playwright
           npx playwright install --with-deps chromium
           bash scripts/ci-run.sh node test/ui.test.js
+      - name: Build the app for Linux
+        run: bash scripts/ci-run.sh npx tauri build --no-bundle
+      - name: End to end on a virtual screen
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" python3 -W ignore test/e2e-linux.py src-tauri/target/release/sticky-reminders "$RUNNER_TEMP/shots" 2>&1 | grep -E '^(ok|FAIL|all|[0-9]+ FAILED|      )' | tee e2e.txt
+          code=${PIPESTATUS[0]}
+          body=$(sed 's/%/%25/g' e2e.txt | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
+          if [ "$code" -ne 0 ]; then echo "::error title=End to end (Linux)::$body"; else echo "::notice title=End to end (Linux)::$body"; fi
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

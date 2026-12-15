@@ -14,7 +14,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $failed = 0
 $lines = [System.Collections.Generic.List[string]]::new()
-function Say([string]$m) { Write-Host $m; $lines.Add($m) }
+$Report = [System.IO.Path]::GetFullPath($Report)
+Set-Content -Path $Report -Value '' -NoNewline
+# Every line goes to the report file straight away, so a run that is cut short still leaves its findings.
+function Say([string]$m) { Write-Host $m; $lines.Add($m); Add-Content -Path $Report -Value $m }
+# Run a program and wait for it alone (Start-Process -Wait would also wait for anything it starts, such as the app).
+function Run([string]$exe, [string[]]$arguments, [int]$timeoutSec = 300) {
+  $p = Start-Process $exe -ArgumentList $arguments -PassThru
+  if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill() } catch {}; throw "$(Split-Path $exe -Leaf) did not finish within $timeoutSec s" }
+  $p.ExitCode
+}
 function Check($ok, [string]$what) { if ($ok) { Say "ok    $what" } else { Say "FAIL  $what"; $script:failed++ } }
 function Soft($ok, [string]$what) { if ($ok) { Say "ok    $what" } else { Say "note  NOT: $what" } }
 function Stage([string]$name, [scriptblock]$body) {
@@ -118,7 +127,8 @@ Stage 'Reminders as version 1.0.2 left them' {
 if ($OldInstaller) {
   Stage 'Version 1.0.2 (Electron), installed from its release' {
     Say "1.0.2 installer: $(MB (Get-Item $OldInstaller).Length)"
-    Start-Process $OldInstaller -ArgumentList '/S' -Wait
+    $code = Run $OldInstaller @('/S')
+    Say "1.0.2 installer exit code $code"
     for ($i = 0; $i -lt 60 -and -not (Test-Path $oldExe); $i++) { Start-Sleep -Milliseconds 500 }
     Check (Test-Path $oldExe) "1.0.2 installed to $oldDir"
     Check (Test-Path "$uninst\$guid") '1.0.2 uninstall entry is where the new installer expects it'
@@ -142,9 +152,9 @@ if ($OldInstaller) {
 Stage 'Update the way 1.0.2 does it: Setup.exe --updated /S --force-run (old app still running)' {
   $before = Tasks | ConvertTo-Json -Depth 6 -Compress
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $i = Start-Process $Installer -ArgumentList '--updated', '/S', '--force-run' -PassThru -Wait
-  Say "installer finished in $([int]$sw.Elapsed.TotalSeconds) s with exit code $($i.ExitCode)"
-  Check ($i.ExitCode -eq 0) 'installer succeeded'
+  $code = Run $Installer @('--updated', '/S', '--force-run')
+  Say "installer finished in $([int]$sw.Elapsed.TotalSeconds) s with exit code $code"
+  Check ($code -eq 0) 'installer succeeded'
   Check (Test-Path $newExe) "new app installed to $newDir"
   $p = $null
   for ($n = 0; $n -lt 100 -and -not $p; $n++) { $p = Get-Process -Name 'sticky-reminders' -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $p) { Start-Sleep -Milliseconds 200 } }
@@ -229,6 +239,7 @@ Stage 'After a minute: leftovers of 1.x tidied, reminders untouched' {
 Stage 'The new version, measured' {
   Say "new installed size: $(MB (DirSize $newDir)) ($((Get-ChildItem $newDir -File | ForEach-Object { "$($_.Name) $(MB $_.Length)" }) -join ', '))"
   $p = Measure-App '2.x' $newExe 'sticky-reminders'
+  Say "web view profile kept in %LOCALAPPDATA%\com.stickyreminders.app: $(MB (DirSize (Join-Path $env:LOCALAPPDATA 'com.stickyreminders.app')))"
   if ($p) {
     # Close the window (it hides); after 90 s out of sight the app lets the web view go.
     [Win.User32]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
@@ -254,8 +265,8 @@ Stage 'The new version, measured' {
 Stage 'Updating over itself: Setup.exe --updated /S /UPDATE --force-run (app running)' {
   $before = Tasks | ConvertTo-Json -Depth 6 -Compress
   $old = @(Get-Process -Name 'sticky-reminders' -ErrorAction SilentlyContinue | ForEach-Object Id)
-  $i = Start-Process $Installer -ArgumentList '--updated', '/S', '/UPDATE', '--force-run' -PassThru -Wait
-  Check ($i.ExitCode -eq 0) 'installer succeeded'
+  $code = Run $Installer @('--updated', '/S', '/UPDATE', '--force-run')
+  Check ($code -eq 0) 'installer succeeded'
   $p = $null
   for ($n = 0; $n -lt 100 -and -not $p; $n++) { $p = Get-Process -Name 'sticky-reminders' -ErrorAction SilentlyContinue | Where-Object { $old -notcontains $_.Id } | Select-Object -First 1; if (-not $p) { Start-Sleep -Milliseconds 200 } }
   Check ($null -ne $p) 'the app was closed, replaced and started again'
@@ -265,7 +276,7 @@ Stage 'Updating over itself: Setup.exe --updated /S /UPDATE --force-run (app run
 }
 
 Stage 'Uninstall' {
-  Start-Process (Join-Path $newDir 'uninstall.exe') -ArgumentList '/S' -Wait
+  Run (Join-Path $newDir 'uninstall.exe') @('/S') | Out-Null
   for ($n = 0; $n -lt 60 -and (Test-Path $newExe); $n++) { Start-Sleep -Milliseconds 500 }
   Check (-not (Test-Path $newExe)) 'program removed'
   Check (-not (Test-Path "$uninst\Sticky Reminders")) 'uninstall entry removed'
@@ -275,5 +286,4 @@ Stage 'Uninstall' {
 
 Say ""
 Say $(if ($failed) { "$failed check(s) FAILED" } else { 'All checks passed' })
-[System.IO.File]::WriteAllLines($Report, $lines)
 exit $(if ($failed) { 1 } else { 0 })
