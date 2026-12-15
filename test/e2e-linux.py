@@ -23,7 +23,7 @@ def check(ok, what):
     if not ok: fails.append(what)
 def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout.strip()
 def wins(visible=True):
-    a = ['xdotool', 'search'] + (['--onlyvisible'] if visible else []) + ['--name', '^Sticky Reminders$']
+    a = ['xdotool', 'search'] + (['--onlyvisible'] if visible else []) + ['--name', r'^Sticky Reminders( \([0-9]+\))?$']
     return [w for w in sh(*a).split() if w]
 def geom(w):
     g = dict(l.split('=') for l in sh('xdotool', 'getwindowgeometry', '--shell', w).splitlines() if '=' in l)
@@ -106,6 +106,13 @@ try:
     check(wait(lambda: 'Ring the nursery' in titles(), 5), 'typed a reminder; saved to reminders.json')
     added = [x for x in state()['tasks'] if x['title'] == 'Ring the nursery'][0]
     check(added['urgent'] is True and added['source'] == 'me' and len(added['id']) == 8, '"!" made it urgent; same fields as version 1')
+    # a time typed after it: taken off the title, and the reminder waits until then
+    subprocess.run(['xdotool', 'type', '--delay', '15', 'Chase the quote in 2 hours']); time.sleep(0.4); shot('1c-typed-time'); subprocess.run(['xdotool', 'key', 'Return'])
+    check(wait(lambda: 'Chase the quote' in titles(), 5), 'typed "Chase the quote in 2 hours": saved as "Chase the quote"')
+    q = [x for x in state()['tasks'] if x['title'] == 'Chase the quote'][0]
+    check(abs(q['snoozeUntil'] - (time.time() * 1000 + 2 * 3600e3)) < 30e3, '... snoozed for two hours')
+    open_count = lambda: sum(1 for x in state()['tasks'] if not x['done'] and not x['snoozeUntil'])
+    check(wait(lambda: sh('xdotool', 'getwindowname', w) == f'Sticky Reminders ({open_count()})', 3), f'window title carries the count for the taskbar: {sh("xdotool", "getwindowname", w)}')
 
     # snooze wake-up: comes back on its own, on top, and the window shows
     check(wait(lambda: state()['tasks'][0]['title'] == 'Wakes in a moment' and state()['tasks'][0]['snoozeUntil'] is None, 30, 0.5), 'snoozed reminder woke and moved to the top')
@@ -123,6 +130,21 @@ try:
     time.sleep(0.4); shot('3-claude-added')
     r = rpc(3, 'tools/call', dict(name='list_reminders', arguments={}))
     check('Ring the nursery · urgent' in r['result']['content'][0]['text'], 'MCP list_reminders sees what was typed in the app')
+    # a deadline a few seconds away: when it passes, the reminder moves to the top (and goes red)
+    due_at = (datetime.datetime.now() + datetime.timedelta(seconds=7)).strftime('%Y-%m-%dT%H:%M:%S')
+    r = rpc(31, 'tools/call', dict(name='add_reminder', arguments=dict(title='VAT return', due=due_at, position='bottom')))
+    check(', due ' in r['result']['content'][0]['text'], 'MCP add_reminder with a due time: ' + r['result']['content'][0]['text'][:70])
+    check(wait(lambda: 'VAT return' in titles() and titles()[0] != 'VAT return', 5), 'added at the bottom')
+    check(wait(lambda: titles()[0] == 'VAT return' and state()['tasks'][0].get('overdueAt'), 20, 0.5), 'once overdue it moved to the top by itself')
+    time.sleep(0.5); shot('3b-overdue')
+    # repeating: ticking it off brings it back next time round
+    r = rpc(32, 'tools/call', dict(name='add_reminder', arguments=dict(title='Timesheet', repeat='weekdays')))
+    check(wait(lambda: 'Timesheet' in titles(), 5), 'repeating reminder added')
+    r = rpc(33, 'tools/call', dict(name='complete_reminder', arguments=dict(id='Timesheet')))
+    check('comes back' in r['result']['content'][0]['text'], 'completing it says when it comes back: ' + r['result']['content'][0]['text'][:80])
+    check(wait(lambda: [x for x in state()['tasks'] if x['title'] == 'Timesheet'][0]['snoozeUntil'], 5), '... and the app snoozed it to the next weekday rather than finishing it')
+    t_ = [x for x in state()['tasks'] if x['title'] == 'Timesheet'][0]
+    check(not t_['done'] and datetime.datetime.fromtimestamp(t_['snoozeUntil'] / 1000).weekday() < 5, 'next occurrence is on a weekday')
 
     # window sizes
     click(w, -190, 32); check(wait(lambda: geom(w) == (1301, 12, 607, 1056), 3), f'Tall button: {geom(w)}')
@@ -135,7 +157,7 @@ try:
     def upd_file(): return os.path.join(cfg, 'sticky-reminders-update', 'Sticky-Reminders-Setup-9.9.9.exe')
     time.sleep(max(0, 66 - (time.time() - t0))); shot('5-update-available')
     x, y, ww, hh = geom(w)
-    subprocess.run(['xdotool', 'mousemove', str(x + ww - 45), str(y + 79), 'click', '1'])   # the banner's "Install"
+    subprocess.run(['xdotool', 'mousemove', str(x + ww - 90), str(y + 79), 'click', '1'])   # the banner's "Install" (left of "Later")
     check(wait(lambda: os.path.exists(upd_file()), 15), 'update offered, Install clicked, installer downloaded')
     check(os.path.exists(upd_file()) and open(upd_file(), 'rb').read() == installer, 'downloaded installer is byte-for-byte the published one')
     time.sleep(0.5); shot('6-update-ready')
@@ -183,6 +205,17 @@ try:
     shown = wait(lambda: bool(wins()), due - time.time() + 12, 0.25)
     check(shown and time.time() >= due - 0.5, f'popped up on schedule ({time.time() - due:+.1f}s from {nxt.strftime("%H:%M")}:00)')
     time.sleep(0.6); shot('8-scheduled-pop-up')
+
+    # paused: the next scheduled time passes quietly
+    subprocess.run(['xdotool', 'key', 'Escape']); subprocess.run(['xdotool', 'key', 'Escape'])
+    wait(lambda: not wins(), 3)
+    nxt = datetime.datetime.now() + datetime.timedelta(minutes=1 if datetime.datetime.now().second < 50 else 2)
+    for i, op in enumerate([dict(op='pause', until='1h'), dict(op='prefs', prefs=dict(dailyTime=nxt.strftime('%H:%M')))]):
+        open(os.path.join(data, 'inbox', 'x.tmp'), 'w').write(json.dumps(op)); os.rename(os.path.join(data, 'inbox', 'x.tmp'), os.path.join(data, 'inbox', f'{int(time.time()*1000)}-{i}-e2e.json'))
+    check(wait(lambda: (state()['prefs'].get('pausedUntil') or 0) > time.time() * 1000 + 3500e3, 5), 'pop-ups paused for an hour')
+    due = nxt.replace(second=0, microsecond=0).timestamp()
+    shown = wait(lambda: bool(wins()), due - time.time() + 12, 0.25)
+    check(not shown, f'no pop-up at {nxt.strftime("%H:%M")} while paused')
     check(open(os.path.join(cfg, 'app.log')).read().count('panicked') == 0, 'no errors in the app log')
     final = state()
     check(final['version'] == 1 and all(k in final['prefs'] for k in v1['prefs']) and [x for x in final['tasks'] if x['id'] == '3fa9c1d2'][0] == v1['tasks'][0], 'file is still in the version-1 format; untouched reminders identical')

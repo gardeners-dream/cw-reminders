@@ -3,11 +3,19 @@
 A small Windows desktop app for reminders that pop up on a schedule, in a sticky-note style. You can type reminders into it yourself, or Claude can add them.
 
 - Sits in the bottom-right of your **main** screen, taking about a tenth of it. It can expand upwards, go to the centre or go full screen (Ctrl+1–4), and drag-and-snap moves it between those.
-- Comes to the front on a schedule: every 30 minutes (on the hour and half past), every hour, every 2 or 4 hours between your start and end hours, or once a day at a set time. The default is every hour from 8:00 to 17:00, Monday to Friday, with a soft chime. Change it in **⋯ → Settings** or from the tray.
-- **Check for updates** in the ⋯ menu or the tray installs new versions from this repository's Releases.
-- Add, drag to reprioritise, tick to complete, snooze (1 hour, tomorrow 8:00, next week or a set time), edit, mark urgent and delete, with undo.
+- Comes to the front on a schedule: every 30 minutes (on the hour and half past), every hour, every 2 or 4 hours between your start and end hours, or once a day at a set time. The default is every hour from 8:00 to 17:00, Monday to Friday, with a soft chime. Change it in **⋯ → Settings** or from the tray. Pop-ups come to the front **without taking the keyboard** from whatever you're typing in; click the window to use it.
+- **Pause pop-ups** for an hour or until tomorrow from the ⋯ menu or the tray's **Pop up** menu.
+- Add, drag to reprioritise, tick to complete, snooze (1 hour, this afternoon, tomorrow 8:00, Monday morning, next week or a set time), edit, mark urgent and delete, with undo.
+- **Type a time after a reminder** and it's understood: "call the bank at 3pm", "ring Sam tomorrow", "chase the quote in 2 hours", "monday 9am". The reminder waits (snoozed) until then. A small hint under the box shows how it was read; click the hint to keep your words as typed.
+- **Due dates:** "VAT return by friday" (or right-click → Due) shows now and, once overdue, turns red and moves to the top.
+- **Repeating reminders:** "stock report every monday 9am", "timesheet every weekday", "pay rent monthly", or right-click → Repeat. Ticking one off brings it back next time round.
+- **Colours:** right-click a note to pick its colour.
+- **Search** with Ctrl+F.
+- The number of open reminders shows on the taskbar button (a small red badge), in the window's title and in the tray tooltip.
+- Completed reminders are cleared a week after they were ticked (switch off in Settings).
+- **Updates:** checked every four hours. A waiting update puts a red dot on the ⋯ button, leads its menu ("Install version X", then "Restart to update"), shows in the tray menu and comes back as a banner after other messages until you install it or press **Later** (which hides the banner until tomorrow). **Check for updates** is in the ⋯ menu and the tray.
 - Starts with Windows and lives in the tray. Ctrl+Alt+R shows it from anywhere.
-- **Claude:** the app's own exe is also an MCP server (`sticky-reminders.exe --mcp`), so nothing else needs installing. Use the tray menu to connect Claude Desktop, or to copy the Claude Code command.
+- **Claude:** the app's own exe is also an MCP server (`sticky-reminders.exe --mcp`), so nothing else needs installing. Use the tray menu to connect Claude Desktop, or to copy the Claude Code command. Claude can add reminders with a time, a due date or a repeat, in the same plain English ("friday 3pm").
 
 ## How it fits together
 
@@ -17,6 +25,7 @@ Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web 
 |---|---|
 | `ui/` | The interface (plain HTML/CSS/JS, no build step). It draws what the app sends it and asks the app to make changes |
 | `src-tauri/src/core.rs` | Data model and every change (add, complete, snooze, move…), the pop-up schedule, the reminders file and the inbox. **New reminder features belong here**; it has no window code and is covered by `core_tests.rs` |
+| `src-tauri/src/natural.rs` | Plain-English times at the end of a reminder ("at 3pm", "by friday", "every monday") |
 | `src-tauri/src/mcp.rs` | The MCP server for Claude (`--mcp`), built on `core.rs` |
 | `src-tauri/src/app.rs` | The window, tray, timer, global shortcut, start with Windows, and the commands the interface can call |
 | `src-tauri/src/layout.rs` | Window sizes on the primary display and drag-to-snap |

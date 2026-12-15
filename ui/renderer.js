@@ -18,13 +18,19 @@ const api = {
   startDrag: () => call('start_drag'),
   toggleFull: () => call('toggle_full'),
   openReleases: () => call('open_releases'),
+  pause: until => call('pause', { until }),
+  preview: text => call('parse_preview', { text }),
+  updateLater: () => call('update_later'),
   on: (name, fn) => { handlers[name] = fn; }
 };
 const $ = id => document.getElementById(id);
 const body = $('body'), win = $('win');
-let state = { tasks: [], prefs: {} }, mode = 'corner', sel = null, menu = null, editing = null, dragging = false;
+let state = { tasks: [], prefs: {} }, mode = 'corner', sel = null, menu = null, editing = null, dragging = false, query = '';
 const openSec = { snz: false, done: false };
-const PAPER = ['#ffe36e', '#c6efa9', '#ffca8c', '#ffc2dc'];
+// yellow, green, orange, pink, then blue (Claude's colour, which can also be picked by hand)
+const PAPER = ['#ffe36e', '#c6efa9', '#ffca8c', '#ffc2dc', '#a9d1ff'], RED = '#ff9d92';
+const COLOUR_NAMES = ['Yellow', 'Green', 'Orange', 'Pink', 'Blue'];
+const REPEATS = [['', 'Off'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly'], ['monthly', 'Monthly']];
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const hm = d => d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -36,12 +42,15 @@ function when(ms) {
   if (d - now < 6 * 864e5) return d.toLocaleDateString('en-GB', { weekday: 'short' }) + ' ' + hm(d);
   return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }) + ' ' + hm(d);
 }
-const colour = t => t.urgent ? '#ff9d92' : t.source === 'claude' ? '#a9d1ff' : PAPER[(t.color ?? 0) % PAPER.length];
+const overdue = t => !t.done && t.due && t.due <= Date.now();
+const colour = t => t.urgent || overdue(t) ? RED : t.source === 'claude' && !t.colorSet ? PAPER[4] : PAPER[(t.color ?? 0) % PAPER.length];
 const tilt = t => { let h = 0; for (const c of t.id) h = (h * 31 + c.charCodeAt(0)) | 0; return ((Math.abs(h) % 9) - 4) * 0.08 + 'deg'; };
 const active = () => state.tasks.filter(t => !t.done && !t.snoozeUntil);
+const matches = t => !query || (t.title + ' ' + (t.note || '')).toLowerCase().includes(query);
+const pausedUntil = () => state.prefs.pausedUntil > Date.now() ? state.prefs.pausedUntil : null;
 
 let nextAt = null;
-function nextNudgeLabel() { return !state.prefs.nudges ? 'pop-ups off' : nextAt ? 'next pop-up ' + when(nextAt) : ''; }
+function nextNudgeLabel() { return !state.prefs.nudges ? 'pop-ups off' : pausedUntil() ? 'pop-ups paused until ' + when(pausedUntil()) : nextAt ? 'next pop-up ' + when(nextAt) : ''; }
 async function refreshNext() { nextAt = await api.nextNudge(); $('sub').textContent = `${active().length} to do · ${nextNudgeLabel()}`; if (!$('settings').hidden) $('sNext').textContent = nextAt ? 'Next pop-up: ' + when(nextAt) : 'Pop-ups are off.'; }
 
 const I = {
@@ -50,11 +59,22 @@ const I = {
   grip: '<svg viewBox="0 0 20 20"><path d="M5 7h10M5 10h10M5 13h10"/></svg>'
 };
 
+const REPEAT_LABEL = { daily: 'Daily', weekdays: 'Weekdays', weekly: 'Weekly', monthly: 'Monthly' };
+function hilite(s) {
+  if (!query) return esc(s);
+  const i = s.toLowerCase().indexOf(query);
+  return i < 0 ? esc(s) : esc(s.slice(0, i)) + '<mark>' + esc(s.slice(i, i + query.length)) + '</mark>' + esc(s.slice(i + query.length));
+}
 function row(t, kind) {
-  const meta = [t.urgent && '<span class="hi">Urgent</span>', t.source === 'claude' && '<span class="cl">via Claude</span>',
-    t.snoozeUntil ? `<span>Back ${esc(when(t.snoozeUntil))}</span>` : t.done && t.doneAt ? `<span>Done ${esc(when(t.doneAt))}</span>` : t.note && `<span>${esc(t.note)}</span>`]
+  const late = overdue(t);
+  const meta = [t.urgent && '<span class="hi">Urgent</span>', late && !kind && `<span class="od">Overdue · was due ${esc(when(t.due))}</span>`,
+    t.source === 'claude' && '<span class="cl">via Claude</span>',
+    t.snoozeUntil ? `<span>Back ${esc(when(t.snoozeUntil))}</span>` : t.done && t.doneAt ? `<span>Done ${esc(when(t.doneAt))}</span>` : '',
+    t.due && !late && !t.done && `<span>Due ${esc(when(t.due))}</span>`,
+    t.repeat && REPEAT_LABEL[t.repeat] && `<span title="Repeats">↻ ${REPEAT_LABEL[t.repeat]}</span>`,
+    !t.snoozeUntil && !t.done && t.note && `<span>${hilite(t.note)}</span>`]
     .filter(Boolean).join(' · ');
-  const title = editing === t.id ? `<input id="edit" value="${esc(t.title)}" maxlength="300">` : `<b>${esc(t.title)}</b>`;
+  const title = editing === t.id ? `<input id="edit" value="${esc(t.title)}" maxlength="300">` : `<b>${hilite(t.title)}</b>`;
   return `<li class="row ${kind} ${sel === t.id && !kind ? 'sel' : ''}" data-id="${esc(t.id)}" style="--c:${colour(t)};--r:${tilt(t)}">
    <button class="chk" data-a="chk" title="${kind ? 'Put back on the list' : 'Done (Space)'}">${I.tick}</button>
    <div class="tx">${title}${meta ? `<div class="m">${meta}</div>` : ''}</div>
@@ -63,17 +83,22 @@ function row(t, kind) {
 }
 
 function render() {
-  const act = active(), snz = state.tasks.filter(t => !t.done && t.snoozeUntil).sort((a, b) => a.snoozeUntil - b.snoozeUntil), dn = state.tasks.filter(t => t.done);
+  const all = active(), act = all.filter(matches);
+  const snz = state.tasks.filter(t => !t.done && t.snoozeUntil && matches(t)).sort((a, b) => a.snoozeUntil - b.snoozeUntil), dn = state.tasks.filter(t => t.done && matches(t));
   if (sel && !act.some(t => t.id === sel)) sel = null;
-  $('sub').textContent = `${act.length} to do · ${nextNudgeLabel()}`;
+  $('sub').textContent = `${all.length} to do · ${nextNudgeLabel()}`;
   refreshNext();
   const scroll = body.scrollTop;
-  body.innerHTML = (act.length ? `<ul id="act">${act.map(t => row(t, '')).join('')}</ul>` : `<div class="empty"><b>All clear</b>Nothing to do right now.</div>`) +
-    (snz.length ? `<div class="sec ${openSec.snz ? 'open' : ''}" data-s="snz"><div><button data-a="sec">Snoozed · ${snz.length}<i>›</i></button></div><ul>${snz.map(t => row(t, 'snzd')).join('')}</ul></div>` : '') +
-    (dn.length ? `<div class="sec ${openSec.done ? 'open' : ''}" data-s="done"><div><button data-a="sec">Completed · ${dn.length}<i>›</i></button><button class="clr" data-a="clear">Clear</button></div><ul>${dn.map(t => row(t, 'done')).join('')}</ul></div>` : '');
+  // While searching, every section that has a match is open.
+  const open = s => query || openSec[s] ? 'open' : '';
+  const empty = query ? `<div class="empty"><b>No matches</b>Nothing open matches “${esc(query)}”.</div>` : `<div class="empty"><b>All clear</b>Nothing to do right now.</div>`;
+  body.innerHTML = (act.length ? `<ul id="act">${act.map(t => row(t, '')).join('')}</ul>` : (query && (snz.length || dn.length) ? '' : empty)) +
+    (snz.length ? `<div class="sec ${open('snz')}" data-s="snz"><div><button data-a="sec">Snoozed · ${snz.length}<i>›</i></button></div><ul>${snz.map(t => row(t, 'snzd')).join('')}</ul></div>` : '') +
+    (dn.length ? `<div class="sec ${open('done')}" data-s="done"><div><button data-a="sec">Completed · ${dn.length}<i>›</i></button><button class="clr" data-a="clear">Clear</button></div><ul>${dn.map(t => row(t, 'done')).join('')}</ul></div>` : '');
   body.scrollTop = scroll;
   document.querySelectorAll('#tb [data-m]').forEach(b => b.classList.toggle('on', b.dataset.m === mode));
-  win.className = 'win m-' + mode;
+  win.className = 'win m-' + mode + (query ? ' searching' : '');
+  $('bMore').classList.toggle('dot', ['available', 'ready'].includes(upd.state));
   const ed = $('edit'); if (ed) { ed.focus(); ed.select(); }
 }
 
@@ -84,41 +109,61 @@ async function act(op, undoText) {
 }
 
 /* banner: a message, optionally with one action button */
-let bt, bannerFn = null;
-function banner(text, action, keep) {
+let bt, bannerFn = null, bannerKind = '';
+function banner(text, action, keep, kind = '') {
   if (action === true) action = { label: 'Undo', fn: () => act({ op: 'undo' }) };
-  bannerFn = action ? action.fn : null;
+  bannerFn = action ? action.fn : null; bannerKind = kind;
   $('bannerText').textContent = text;
   $('bannerAct').textContent = action ? action.label : '';
-  $('banner').className = 'banner show' + (action ? ' act' : '');
+  $('banner').className = 'banner show' + (action ? ' act' : '') + (kind === 'upd' ? ' upd later' : '');
   clearTimeout(bt);
-  if (!keep) bt = setTimeout(() => $('banner').className = 'banner', action ? 6000 : 12000);
+  if (!keep) bt = setTimeout(hideBanner, action ? 6000 : 12000);
 }
-const hideBanner = () => { clearTimeout(bt); $('banner').className = 'banner'; };
-$('bannerAct').onclick = () => { const f = bannerFn; hideBanner(); if (f) f(); };
-$('banner').addEventListener('click', e => { if (e.target.id !== 'bannerAct') hideBanner(); });
+// When any other message goes, a waiting update comes back (unless "Later" was pressed).
+function hideBanner() { clearTimeout(bt); $('banner').className = 'banner'; const was = bannerKind; bannerKind = ''; if (was !== 'upd') setTimeout(updateBanner, 0); }
+$('bannerAct').onclick = e => { e.stopPropagation(); const f = bannerFn; bannerKind = ''; hideBanner(); if (f) f(); };
+$('bannerLater').onclick = e => { e.stopPropagation(); bannerKind = ''; $('banner').className = 'banner'; api.updateLater(); };
+$('banner').addEventListener('click', e => { if (!e.target.closest('button')) hideBanner(); });
 
 /* updates */
 let upd = { state: 'idle' };
+function updateBanner() {
+  if ($('banner').classList.contains('show') && !['upd', 'dl'].includes(bannerKind)) return; // something else is showing
+  if (upd.laterUntil && upd.laterUntil > Date.now()) return;
+  if (upd.state === 'available') banner(`Version ${upd.version} of Sticky Reminders is available.`, { label: 'Install', fn: () => api.downloadUpdate() }, true, 'upd');
+  else if (upd.state === 'ready') banner(`Version ${upd.version} is ready.`, { label: 'Restart now', fn: () => api.installUpdate() }, true, 'upd');
+}
 function showUpdate(u) {
   upd = u;
-  const m = u.manual;
+  $('bMore').classList.toggle('dot', ['available', 'ready'].includes(u.state));
+    const m = u.manual;
+  // Asked for by hand, it shows even after "Later".
+  if (m && ['available', 'ready'].includes(u.state)) upd.laterUntil = null;
   if (u.state === 'checking' && m) banner('Checking for updates…', null, true);
   else if (u.state === 'none' && m) banner(`You're up to date (version ${u.current}).`);
-  else if (u.state === 'available') banner(`Version ${u.version} is available.`, { label: 'Install', fn: () => api.downloadUpdate() }, true);
-  else if (u.state === 'downloading') banner(`Downloading update… ${u.percent || 0}%`, null, true);
-  else if (u.state === 'ready') banner(`Version ${u.version} is ready.`, { label: 'Restart now', fn: () => api.installUpdate() }, true);
+  else if (u.state === 'available' || u.state === 'ready') { if (bannerKind === 'upd' || m) bannerKind = 'upd'; updateBanner(); }
+  else if (u.state === 'downloading') banner(`Downloading update… ${u.percent || 0}%`, null, true, 'dl');
   else if (u.state === 'error' && m) banner(`Couldn't check for updates: ${u.error || 'no connection'}`);
   else if (u.state === 'unsupported' && m) banner('This copy can\'t update itself. Install the latest Setup.exe once, then updates work from here.', { label: 'Download', fn: () => api.openReleases() }, true);
 }
 function moreMenu(anchor) {
   const r = anchor.getBoundingClientRect();
-  const label = upd.state === 'ready' ? `Restart to install ${upd.version}` : upd.state === 'downloading' ? `Downloading… ${upd.percent || 0}%` : upd.state === 'available' ? `Install version ${upd.version}` : 'Check for updates';
-  const m = openMenu(`<button data-c="set"><b>Settings…</b></button><button data-c="upd"><b>${esc(label)}</b></button><p>Sticky Reminders ${esc(upd.current || '')}</p>`, r.right - 200, r.bottom + 4);
+  const waiting = ['available', 'ready'].includes(upd.state);
+  const label = upd.state === 'ready' ? 'Restart to update' : upd.state === 'downloading' ? `Downloading… ${upd.percent || 0}%` : upd.state === 'available' ? `Install version ${upd.version}` : 'Check for updates';
+  const updBtn = `<button data-c="upd" class="${waiting ? 'em' : ''}"><b>${esc(label)}</b>${upd.state === 'ready' ? `<span>${esc(upd.version || '')}</span>` : ''}</button>`;
+  const p = pausedUntil();
+  const pause = p ? `<button data-c="resume"><b>Resume pop-ups</b><span>paused until ${esc(when(p))}</span></button>`
+    : `<button data-c="p1h"><b>Pause pop-ups for 1 hour</b></button><button data-c="ptm"><b>Pause until tomorrow</b></button>`;
+  const m = openMenu((waiting ? updBtn + '<hr>' : '') + pause + `<hr><button data-c="find"><b>Search</b><span>Ctrl+F</span></button><button data-c="set"><b>Settings…</b></button>` +
+    (waiting ? '' : updBtn) + `<p>Sticky Reminders ${esc(upd.current || '')}</p>`, r.right - 230, r.bottom + 4);
   m.addEventListener('click', e => {
-    if (e.target.closest('[data-c=set]')) { closeMenu(); openSettings(); return; }
-    if (!e.target.closest('[data-c=upd]')) return; closeMenu();
-    if (upd.state === 'ready') api.installUpdate(); else if (upd.state === 'available') api.downloadUpdate(); else if (upd.state !== 'downloading') api.checkUpdates();
+    const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return; closeMenu();
+    if (c === 'set') openSettings();
+    else if (c === 'find') openSearch();
+    else if (c === 'p1h') api.pause('1h');
+    else if (c === 'ptm') api.pause('tomorrow');
+    else if (c === 'resume') api.pause(null);
+    else if (c === 'upd') { if (upd.state === 'ready') api.installUpdate(); else if (upd.state === 'available') api.downloadUpdate(); else if (upd.state !== 'downloading') api.checkUpdates(); }
   });
 }
 $('bMore').onclick = e => { e.stopPropagation(); moreMenu(e.currentTarget); };
@@ -154,7 +199,10 @@ function openMenu(html, x, y) {
 function snoozeMenu(id, anchor) {
   const r = anchor.getBoundingClientRect(), p = state.prefs, now = Date.now();
   const at = n => { const d = new Date(); d.setDate(d.getDate() + n); d.setHours(p.startHour ?? 8, 0, 0, 0); return d.getTime(); };
-  const opts = [['In 1 hour', '1h', now + 3600e3], ['Tomorrow', 'tomorrow', at(1)], ['Next week', 'week', at(7)]];
+  const afternoon = new Date(); afternoon.setHours(14, 0, 0, 0);
+  const toMonday = ((8 - new Date().getDay()) % 7) || 7; // days until next Monday (a week on a Monday)
+  const opts = [['In 1 hour', '1h', now + 3600e3], afternoon > now && ['This afternoon', 'this afternoon', +afternoon], ['Tomorrow', 'tomorrow', at(1)],
+    toMonday > 1 && ['Monday morning', 'monday morning', at(toMonday)], ['Next week', 'week', at(7)]].filter(Boolean);
   const m = openMenu('<p>Snooze until</p>' + opts.map(o => `<button data-u="${o[1]}"><b>${o[0]}</b><span>${esc(when(o[2]))}</span></button>`).join('') +
     `<hr><label>At <input type="time" id="snzT" value="${hm(new Date(now + 2 * 3600e3)).replace(/^(\d\d):\d\d$/, '$1:00')}"><button class="go" data-u="time">Set</button></label>`, r.right - 200, r.bottom + 4);
   m.addEventListener('click', e => {
@@ -167,12 +215,24 @@ function snoozeMenu(id, anchor) {
 function rowMenu(id, x, y) {
   const t = state.tasks.find(t => t.id === id); if (!t) return;
   const open = !t.done && !t.snoozeUntil;
+  const chosen = t.source === 'claude' && !t.colorSet ? 4 : (t.color ?? 0) % PAPER.length;
+  const dueVal = t.due ? new Date(t.due - new Date(t.due).getTimezoneOffset() * 6e4).toISOString().slice(0, 16) : '';
   const m = openMenu(`<button data-c="edit"><b>Edit</b><span>E</span></button>
     <button data-c="urgent"><b>${t.urgent ? 'Not urgent' : 'Mark urgent'}</b><span>U</span></button>
     ${open ? '<button data-c="top"><b>Move to top</b><span>Alt ↑</span></button><button data-c="snooze"><b>Snooze…</b><span>S</span></button>' : '<button data-c="back"><b>Put back on the list</b></button>'}
+    <hr><p>Colour</p><div class="sw">${PAPER.map((c, i) => `<button data-col="${i}" class="${i === chosen ? 'on' : ''}" style="--c:${c}" title="${COLOUR_NAMES[i]}" aria-label="${COLOUR_NAMES[i]}"></button>`).join('')}</div>
+    <p>Repeat</p><div class="row-btns">${REPEATS.map(([v, l]) => `<button data-rep="${v}" class="${(t.repeat || '') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <p>Due</p><label><input type="datetime-local" id="dueT" value="${dueVal}"><button class="go" data-c="due">Set</button></label>
+    ${t.due ? '<button data-c="nodue"><b>Remove due date</b></button>' : ''}
     <hr><button data-c="del" class="danger"><b>Delete</b><span>Del</span></button>`, x, y);
   m.addEventListener('click', e => {
-    const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return; closeMenu();
+    const col = e.target.closest('[data-col]'), rep = e.target.closest('[data-rep]');
+    if (col) { closeMenu(); act({ op: 'update', id, color: +col.dataset.col }); return; }
+    if (rep) { closeMenu(); act({ op: 'update', id, repeat: rep.dataset.rep || null }); return; }
+    const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return;
+    if (c === 'due') { const v = $('dueT').value; if (!v) return; closeMenu(); act({ op: 'update', id, due: v }); return; }
+    closeMenu();
+    if (c === 'nodue') act({ op: 'update', id, due: null });
     if (c === 'edit') startEdit(id);
     if (c === 'urgent') act({ op: 'update', id, urgent: !t.urgent });
     if (c === 'top') act({ op: 'move', id, to: 'top' });
@@ -182,6 +242,12 @@ function rowMenu(id, x, y) {
   });
 }
 document.addEventListener('pointerdown', e => { if (menu && !menu.contains(e.target) && !e.target.closest('#bMore')) closeMenu(); });
+
+/* search (Ctrl+F) */
+function openSearch() { $('searchBar').hidden = false; $('search').focus(); $('search').select(); }
+function closeSearch() { $('searchBar').hidden = true; $('search').value = ''; if (query) { query = ''; render(); } }
+$('search').addEventListener('input', e => { query = e.target.value.trim().toLowerCase(); sel = null; render(); });
+$('searchX').onclick = closeSearch;
 
 /* editing */
 function startEdit(id) { editing = id; render(); }
@@ -217,6 +283,7 @@ body.addEventListener('contextmenu', e => { const li = e.target.closest('.row');
 body.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
   const li = e.target.closest('#act>.row'); if (!li || e.target.closest('button,input')) return;
+  if (query) { sel = li.dataset.id; render(); return; } // a filtered list can't be reordered
   const list = li.parentNode, r = li.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
   let tx = 0, ty = 0, moved = false;
   li.setPointerCapture(e.pointerId);
@@ -227,12 +294,12 @@ body.addEventListener('pointerdown', e => {
     place(ev);
     const kids = [...list.children];
     const s = kids.find(s => { if (s === li) return false; const q = s.getBoundingClientRect(); return ev.clientY > q.top && ev.clientY < q.bottom; });
-    if (s) { kids.indexOf(s) > kids.indexOf(li) ? list.insertBefore(li, s.nextSibling) : list.insertBefore(li, s); place(ev); }
+    if (s) { kids.indexOf(s) > kids.indexOf(li) ? list.insertBefore(li, s.nextSibling) : list.insertBefore(li, s); place(ev); try { li.setPointerCapture(e.pointerId); } catch {} }
     const br = body.getBoundingClientRect();
     if (ev.clientY < br.top + 24) body.scrollTop -= 8; else if (ev.clientY > br.bottom - 24) body.scrollTop += 8;
   };
   const up = () => {
-    li.removeEventListener('pointermove', mv); li.removeEventListener('pointerup', up); li.removeEventListener('pointercancel', up);
+    removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
     dragging = false;
     if (!moved) { sel = li.dataset.id; render(); return; }
     li.style.translate = ''; li.classList.remove('lift');
@@ -241,17 +308,33 @@ body.addEventListener('pointerdown', e => {
     state.tasks = [...ids.map(id => state.tasks.find(t => t.id === id)), ...state.tasks.filter(t => !ids.includes(t.id))];
     render(); act({ op: 'reorder', ids });
   };
-  li.addEventListener('pointermove', mv); li.addEventListener('pointerup', up); li.addEventListener('pointercancel', up);
+  // On the window, not the note: moving the note in the list drops its pointer capture,
+  // and a quick drag would then leave it behind.
+  addEventListener('pointermove', mv); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 });
 
 /* new reminder */
+// "call the bank at 3pm": the hint shows what the time was read as; clicking it keeps the words as typed.
+let keepWords = false, previewSeq = 0;
+async function preview() {
+  const v = $('inp').value.trim().replace(/^!+\s*/, ''), seq = ++previewSeq, chip = $('when');
+  if (!v || keepWords) { chip.hidden = true; return; }
+  const p = await api.preview(v);
+  if (seq !== previewSeq || !p) return;
+  const parts = [p.at && '⏰ ' + when(p.at), p.due && 'Due ' + when(p.due), p.repeat && '↻ ' + REPEAT_LABEL[p.repeat]].filter(Boolean);
+  chip.hidden = !parts.length;
+  chip.textContent = parts.join(' · ');
+}
+$('inp').addEventListener('input', () => { if (!$('inp').value.trim()) keepWords = false; preview(); });
+$('when').onclick = () => { keepWords = true; $('when').hidden = true; $('inp').focus(); };
 $('f').addEventListener('submit', e => {
   e.preventDefault();
   let v = $('inp').value.trim(); if (!v) return;
   const urgent = v.startsWith('!'); if (urgent) v = v.replace(/^!+\s*/, '');
   if (!v) return;
-  $('inp').value = '';
-  act({ op: 'add', task: { title: v, urgent } });
+  $('inp').value = ''; $('when').hidden = true;
+  const parse = !keepWords; keepWords = false;
+  act({ op: 'add', task: { title: v, urgent }, parse });
 });
 function focusNew() { $('inp').focus(); }
 $('bAdd').onclick = focusNew;
@@ -269,6 +352,7 @@ document.addEventListener('contextmenu', e => { if (!e.target.closest('input')) 
 document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (['f3', 'f5', 'f7', 'f12'].includes(k) || (e.ctrlKey && ['r', 'p', 'f', 'g', 'j', 'u', 's', 'o', '+', '-', '=', '0'].includes(k))) e.preventDefault();
+  if (e.ctrlKey && k === 'f' && $('settings').hidden) { closeMenu(); openSearch(); }
 }, true);
 
 /* keyboard */
@@ -279,16 +363,18 @@ document.addEventListener('keydown', e => {
   if (k === 'escape') {
     if (menu) { closeMenu(); return; }
     if (!$('settings').hidden) { closeSettings(); return; }
+    if (!$('searchBar').hidden && (e.target.id === 'search' || query)) { closeSearch(); return; }
     if (inInput) { e.target.blur(); return; }
     api.hide(); return;
   }
+  if (e.target.id === 'search' && (k === 'arrowdown' || k === 'enter')) { e.preventDefault(); e.target.blur(); const a = active().filter(matches); if (a.length) { sel = a[0].id; render(); } return; }
   if (inInput || menu || !$('settings').hidden) return;
-  const a = active(), i = a.findIndex(t => t.id === sel);
+  const a = active().filter(matches), i = a.findIndex(t => t.id === sel);
   if (k === 'n' || (e.ctrlKey && k === 'n')) { e.preventDefault(); focusNew(); return; }
   if (k === 'arrowdown' || k === 'arrowup') {
     e.preventDefault(); if (!a.length) return;
     const d = k === 'arrowdown' ? 1 : -1;
-    if (e.altKey && i > -1) { act({ op: 'move', id: sel, to: d > 0 ? 'down' : 'up' }); return; }
+    if (e.altKey && i > -1 && !query) { act({ op: 'move', id: sel, to: d > 0 ? 'down' : 'up' }); return; }
     sel = a[Math.max(0, Math.min(a.length - 1, i < 0 ? 0 : i + d))].id; render();
     body.querySelector('.row.sel')?.scrollIntoView({ block: 'nearest' }); return;
   }
@@ -313,7 +399,7 @@ function fillSettings() {
   $('sStart').value = String(p.startHour ?? 8); $('sEnd').value = String(p.endHour ?? 17);
   $('fDaily').hidden = $('sInt').value !== 'daily';
   $('fHours').hidden = ['daily', 'off'].includes($('sInt').value);
-  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false;
+  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false;
   $('sVer').textContent = 'Sticky Reminders ' + (upd.current || '');
   refreshNext();
 }
@@ -324,7 +410,7 @@ $('sInt').addEventListener('change', e => { const v = e.target.value; setPref(v 
 $('sDaily').addEventListener('change', e => { if (e.target.value) setPref({ dailyTime: e.target.value }); });
 $('sStart').addEventListener('change', e => { const v = +e.target.value; setPref({ startHour: v, endHour: Math.max(v, +$('sEnd').value) }); });
 $('sEnd').addEventListener('change', e => { const v = +e.target.value; setPref({ endHour: v, startHour: Math.min(v, +$('sStart').value) }); });
-[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
+[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
 $('sDone').onclick = closeSettings;
 $('sUpd').onclick = () => { closeSettings(); api.checkUpdates(); };
 api.on('open-settings', openSettings);
@@ -345,6 +431,7 @@ Promise.resolve(window.__SR_INIT__ || api.init()).then(i => {
   state = i.state; mode = i.mode; upd = i.update; nextAt = i.next;
   render();
   if (['available', 'ready'].includes(upd.state)) showUpdate(upd);
+  updateBanner();
   // Drawn (and the title font is in): tell the app, which shows the window and sends anything
   // that was waiting. Not requestAnimationFrame: a window that isn't shown yet never gets a frame.
   Promise.race([document.fonts.load('700 30px Caveat'), new Promise(r => setTimeout(r, 250))])

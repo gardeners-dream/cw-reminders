@@ -16,7 +16,8 @@ function fakeApp() {
   const state = {
     version: 1,
     tasks: [task('aaaa1111', 'Water the ferns'), task('bbbb2222', 'Order compost', { note: 'Before Friday', color: 1 }), task('cccc3333', 'Call the nursery', { urgent: true }),
-      task('dddd4444', 'From Claude', { source: 'claude' }), task('eeee5555', 'Already done', { done: true, doneAt: now }), task('ffff6666', 'Snoozed one', { snoozeUntil: now + 3600e3 })],
+      task('dddd4444', 'From Claude', { source: 'claude' }), task('eeee5555', 'Already done', { done: true, doneAt: now }), task('ffff6666', 'Snoozed one', { snoozeUntil: now + 3600e3 }),
+      task('gggg7777', 'Weekly stock report', { due: now - 60e3, repeat: 'weekly' })],
     prefs: { mode: 'tall', nudges: true, interval: 60, dailyTime: '09:00', weekends: false, startHour: 8, endHour: 17, sound: false, onTop: false, snap: true }
   };
   const undo = [], calls = [];
@@ -30,7 +31,7 @@ function fakeApp() {
     else if (op.op === 'complete') { t.done = op.done !== false; t.doneAt = now; }
     else if (op.op === 'snooze') { t.snoozeUntil = now + 86400e3; }
     else if (op.op === 'unsnooze') { t.snoozeUntil = null; }
-    else if (op.op === 'update') { if (op.title !== undefined) t.title = op.title; if (op.urgent !== undefined) t.urgent = op.urgent; }
+    else if (op.op === 'update') { for (const k of ['title', 'urgent', 'color', 'due', 'repeat']) if (op[k] !== undefined) t[k] = op[k]; if (op.color !== undefined) t.colorSet = true; if (typeof op.due === 'string') t.due = Date.parse(op.due); }
     else if (op.op === 'delete') { state.tasks = state.tasks.filter(x => x !== t); }
     else if (op.op === 'reorder') { state.tasks = [...op.ids.map(find), ...state.tasks.filter(x => !op.ids.includes(x.id))]; }
     else if (op.op === 'move') { state.tasks = [t, ...state.tasks.filter(x => x !== t)]; }
@@ -48,6 +49,8 @@ function fakeApp() {
       if (cmd === 'set_mode') { state.prefs.mode = args.mode; setTimeout(() => push('mode', args.mode)); }
       if (cmd === 'next_nudge') return state.prefs.nudges ? now + 1800e3 : null;
       if (cmd === 'autostart') return true;
+      if (cmd === 'parse_preview') { const m = /^(.*) at 3pm$/.exec(args.text); return m ? { title: m[1], at: now + 3600e3, due: null, repeat: null } : / every day$/.test(args.text) ? { title: 'x', at: null, due: null, repeat: 'daily' } : { title: args.text, at: null, due: null, repeat: null }; }
+      if (cmd === 'pause') { state.prefs.pausedUntil = args.until ? now + 3600e3 : null; setTimeout(() => push('state', state)); }
       return null;
     }
   };
@@ -55,7 +58,7 @@ function fakeApp() {
 
 (async () => {
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 607, height: 700 } });
+  const page = await browser.newPage({ viewport: { width: 607, height: 1000 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
@@ -71,7 +74,8 @@ function fakeApp() {
   const calls = name => page.evaluate(n => window.__fake.calls.filter(c => c[0] === n).map(c => c[1]), name);
   const lastOp = async () => (await calls('act')).pop().op;
   const titles = () => page.$$eval('#act .row b', e => e.map(x => x.textContent));
-  const banner = () => page.$eval('#banner', e => e.classList.contains('show') ? e.textContent.trim() : '');
+  // What the banner shows: its text and the buttons that are visible.
+  const banner = () => page.$eval('#banner', e => e.classList.contains('show') ? [...e.children].filter(x => getComputedStyle(x).display !== 'none').map(x => x.textContent).join('').trim() : '');
   const push = (name, data) => page.evaluate(([n, d]) => window.__fake.push(n, d), [name, data]);
   const settle = () => page.waitForTimeout(60);
 
@@ -80,8 +84,12 @@ function fakeApp() {
   await page.waitForFunction(() => window.__fake.calls.some(c => c[0] === 'ready'));
   assert.strictEqual((await calls('init')).length, 1);
   assert.strictEqual((await calls('ready')).length, 1);
-  assert.deepStrictEqual(await titles(), ['Water the ferns', 'Order compost', 'Call the nursery', 'From Claude']);
-  assert.match(await page.textContent('#sub'), /^4 to do · next pop-up \d\d:\d\d$/);
+  assert.deepStrictEqual(await titles(), ['Water the ferns', 'Order compost', 'Call the nursery', 'From Claude', 'Weekly stock report']);
+  assert.match(await page.textContent('#sub'), /^5 to do · next pop-up \d\d:\d\d$/);
+  // overdue: red, says so, shows its repeat
+  assert.match(await page.textContent('.row[data-id=gggg7777] .m'), /^Overdue · was due \d\d:\d\d · ↻ Weekly$/);
+  assert.strictEqual(await page.$eval('.row[data-id=gggg7777]', e => e.style.getPropertyValue('--c')), '#ff9d92');
+  await page.evaluate(() => { const f = window.__fake; f.state.tasks = f.state.tasks.filter(t => t.id !== 'gggg7777'); f.push('state', f.state); });
   assert.ok(await page.$eval('#win', e => e.classList.contains('m-tall')));
   assert.ok(await page.$eval('[data-m=tall]', e => e.classList.contains('on')));
   assert.match(await page.textContent('#act .row:nth-child(3) .m'), /Urgent/);
@@ -92,9 +100,23 @@ function fakeApp() {
 
   // add, and "!" for urgent
   await page.fill('#inp', 'Buy bulbs'); await page.press('#inp', 'Enter');
-  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Buy bulbs', urgent: false } });
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Buy bulbs', urgent: false }, parse: true });
   await page.fill('#inp', '!  Pay the invoice'); await page.press('#inp', 'Enter');
-  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Pay the invoice', urgent: true } });
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Pay the invoice', urgent: true }, parse: true });
+  // a time in the text: the hint shows how it was read; clicking the hint keeps the words as typed
+  await page.fill('#inp', 'Call the bank at 3pm');
+  await page.waitForSelector('#when:not([hidden])');
+  assert.match(await page.textContent('#when'), /^⏰ \d\d:\d\d$/);
+  await page.press('#inp', 'Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Call the bank at 3pm', urgent: false }, parse: true });
+  assert.ok(await page.isHidden('#when'));
+  await page.fill('#inp', 'Water the ferns every day');
+  await page.waitForFunction(() => document.querySelector('#when').textContent === '↻ Daily');
+  await page.click('#when');
+  assert.ok(await page.isHidden('#when'));
+  assert.strictEqual(await page.evaluate(() => document.activeElement.id), 'inp');
+  await page.press('#inp', 'Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Water the ferns every day', urgent: false }, parse: false });
   await page.waitForSelector('text=Pay the invoice');
   assert.strictEqual(await page.inputValue('#inp'), '');
 
@@ -109,7 +131,10 @@ function fakeApp() {
 
   // snooze from the clock
   await page.click('#act .row[data-id=bbbb2222] .zz');
-  assert.deepStrictEqual(await page.$$eval('.menu [data-u] b', e => e.map(x => x.textContent)), ['In 1 hour', 'Tomorrow', 'Next week']);
+  {
+    const d = new Date(), presets = ['In 1 hour', d.getHours() < 14 && 'This afternoon', 'Tomorrow', d.getDay() !== 0 && 'Monday morning', 'Next week'].filter(Boolean);
+    assert.deepStrictEqual(await page.$$eval('.menu [data-u] b', e => e.map(x => x.textContent)), presets);
+  }
   await page.click('.menu [data-u=tomorrow]');
   assert.deepStrictEqual(await lastOp(), { op: 'snooze', id: 'bbbb2222', until: 'tomorrow' });
   await page.waitForFunction(() => /Snoozed · 2/.test(document.querySelector('.sec[data-s=snz] button').textContent));
@@ -125,13 +150,39 @@ function fakeApp() {
   await page.fill('#edit', 'Call the nursery today'); await page.press('#edit', 'Enter');
   assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'cccc3333', title: 'Call the nursery today' });
   await page.waitForSelector('text=Call the nursery today');
+  // ... colour, repeat and due date from the same menu
+  const rowMenu = id => page.click(`#act .row[data-id=${id}] .tx`, { button: 'right' });
+  await settle(); await rowMenu('aaaa1111');
+  assert.strictEqual(await page.$$eval('.menu .sw button', e => e.length), 5);
+  assert.ok(await page.$eval('.menu .sw [data-col="0"]', e => e.classList.contains('on')));
+  await page.click('.menu .sw [data-col="2"]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'aaaa1111', color: 2 });
+  await page.waitForFunction(() => document.querySelector('.row[data-id=aaaa1111]').style.getPropertyValue('--c') === '#ffca8c');
+  await rowMenu('dddd4444');
+  assert.ok(await page.$eval('.menu .sw [data-col="4"]', e => e.classList.contains('on')), "Claude's notes start blue");
+  await page.click('.menu [data-rep=weekdays]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'dddd4444', repeat: 'weekdays' });
+  await page.waitForFunction(() => /↻ Weekdays/.test(document.querySelector('.row[data-id=dddd4444] .m').textContent));
+  await rowMenu('dddd4444');
+  assert.ok(await page.$eval('.menu [data-rep=weekdays]', e => e.classList.contains('on')));
+  await page.click('.menu [data-rep=""]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'dddd4444', repeat: null });
+  await settle(); await rowMenu('dddd4444');
+  await page.fill('#dueT', '2030-01-02T15:30'); await page.click('.menu [data-c=due]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'dddd4444', due: '2030-01-02T15:30' });
+  await settle(); await rowMenu('dddd4444');
+  assert.strictEqual(await page.inputValue('#dueT'), '2030-01-02T15:30');
+  await page.click('.menu [data-c=nodue]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'dddd4444', due: null });
+  await settle();
 
   // keyboard: select with arrows, U = urgent, Alt+Up = move, Delete, Ctrl+Z
   await page.click('.hd h1 small'); // somewhere neutral
   await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowDown');
   const sel = await page.$eval('.row.sel', e => e.dataset.id);
+  const wasUrgent = await page.evaluate(id => window.__fake.state.tasks.find(t => t.id === id).urgent, sel);
   await page.keyboard.press('u');
-  assert.deepStrictEqual(await lastOp(), { op: 'update', id: sel, urgent: true });
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: sel, urgent: !wasUrgent });
   await settle();
   await page.keyboard.press('Alt+ArrowUp');
   assert.deepStrictEqual(await lastOp(), { op: 'move', id: sel, to: 'up' });
@@ -149,11 +200,28 @@ function fakeApp() {
   const first = await rows[0].boundingBox(), last = await rows[rows.length - 1].boundingBox();
   await page.mouse.move(last.x + last.width / 2, last.y + last.height / 2); await page.mouse.down();
   await page.mouse.move(last.x + last.width / 2, last.y - 10, { steps: 5 });
-  await page.mouse.move(first.x + first.width / 2, first.y + 4, { steps: 15 }); await page.mouse.up();
+  // a quick drag: big steps, as a real hand makes
+  await page.mouse.move(first.x + first.width / 2, first.y + 4, { steps: 6 }); await page.mouse.up();
   const op = await lastOp();
   assert.strictEqual(op.op, 'reorder');
   assert.deepStrictEqual(op.ids, [before[before.length - 1], ...before.slice(0, -1)]);
   await settle();
+
+  // search: Ctrl+F filters every section; a filtered list can't be dragged; Esc closes it
+  await page.click('.hd h1 small');
+  await page.keyboard.press('Control+f');
+  assert.strictEqual(await page.evaluate(() => document.activeElement.id), 'search');
+  await page.keyboard.type('NURS');
+  assert.deepStrictEqual(await titles(), ['Call the nursery today']);
+  assert.strictEqual(await page.textContent('#act .row mark'), 'nurs');
+  await page.fill('#search', 'already');
+  await page.waitForSelector('.sec.open[data-s=done] .row');
+  assert.deepStrictEqual(await titles(), []);
+  await page.fill('#search', 'zzz');
+  assert.match(await page.textContent('.empty'), /No matches/);
+  await page.press('#search', 'Escape');
+  assert.ok(await page.isHidden('#searchBar'));
+  assert.strictEqual((await titles()).length, await page.evaluate(() => window.__fake.state.tasks.filter(t => !t.done && !t.snoozeUntil).length));
 
   // window sizes: buttons and Ctrl+1..4 ask the app; the page follows what the app says
   await page.click('[data-m=centre]');
@@ -176,6 +244,16 @@ function fakeApp() {
   assert.strictEqual((await calls('start_drag')).length, drags);
   assert.strictEqual(await page.evaluate(() => document.activeElement.id), 'inp');
 
+  // pause pop-ups from the ⋯ menu
+  await page.click('#bMore'); await page.click('.menu [data-c=p1h]');
+  assert.deepStrictEqual((await calls('pause')).pop(), { until: '1h' });
+  await page.waitForFunction(() => /pop-ups paused until \d\d:\d\d$/.test(document.querySelector('#sub').textContent));
+  await page.click('#bMore');
+  assert.match(await page.textContent('.menu [data-c=resume]'), /Resume pop-ups/);
+  await page.click('.menu [data-c=resume]');
+  assert.deepStrictEqual((await calls('pause')).pop(), { until: null });
+  await page.waitForFunction(() => /next pop-up/.test(document.querySelector('#sub').textContent));
+
   // settings
   await page.click('#bMore'); await page.click('.menu [data-c=set]');
   assert.ok(await page.isVisible('#settings'));
@@ -194,6 +272,9 @@ function fakeApp() {
   assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { weekends: true } });
   await page.click('#sAuto');
   assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { autostart: false } });
+  assert.strictEqual(await page.isChecked('#sClear'), true);
+  await page.click('#sClear');
+  assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { autoClear: false } });
   await page.selectOption('#sInt', 'off');
   assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { nudges: false } });
   await page.waitForFunction(() => document.querySelector('#sNext').textContent === 'Pop-ups are off.');
@@ -210,13 +291,39 @@ function fakeApp() {
   await u({ state: 'error', error: 'no connection' }); assert.match(await banner(), /^Couldn't check for updates: no connection/);
   await u({ state: 'unsupported' }); assert.match(await banner(), /can't update itself.*Download$/);
   await page.click('#bannerAct'); assert.strictEqual((await calls('open_releases')).length, 1);
-  await u({ state: 'available', version: '2.1.0', manual: false }); assert.strictEqual(await banner(), 'Version 2.1.0 is available.Install');
-  await page.click('#bannerAct'); assert.strictEqual((await calls('update_download')).length, 1);
+  await page.click('.hd h1 small'); // dismiss
+  assert.ok(!(await page.$eval('#bMore', e => e.classList.contains('dot'))));
+  await u({ state: 'available', version: '2.1.0', manual: false }); assert.strictEqual(await banner(), 'Version 2.1.0 of Sticky Reminders is available.InstallLater');
+  // the ⋯ button keeps a dot, and its menu leads with the update
+  assert.ok(await page.$eval('#bMore', e => e.classList.contains('dot')));
+  await page.click('#bMore');
+  assert.strictEqual(await page.textContent('.menu button:first-child b'), 'Install version 2.1.0');
+  await page.keyboard.press('Escape');
+  // another message takes the banner's place; when it goes, the update comes back
+  await push('nudge', { kind: 'hour', text: "It's 11:00." });
+  assert.strictEqual(await banner(), "It's 11:00.");
+  await page.click('#bannerText');
+  assert.strictEqual(await banner(), 'Version 2.1.0 of Sticky Reminders is available.InstallLater');
+  // "Later" puts it away until tomorrow (the app remembers), but the dot stays
+  await page.click('#bannerLater');
+  assert.strictEqual(await banner(), '');
+  assert.strictEqual((await calls('update_later')).length, 1);
+  await u({ state: 'available', version: '2.1.0', manual: false, laterUntil: Date.now() + 864e5 });
+  await push('nudge', { kind: 'hour', text: "It's 12:00." }); await page.click('#bannerText');
+  assert.strictEqual(await banner(), '');
+  assert.ok(await page.$eval('#bMore', e => e.classList.contains('dot')));
+  await page.click('#bMore'); await page.click('.menu [data-c=upd]');
+  assert.strictEqual((await calls('update_download')).length, 1);
+  await u({ state: 'available', version: '2.1.0' }); // asked for by hand: shows despite "Later"
+  assert.strictEqual(await banner(), 'Version 2.1.0 of Sticky Reminders is available.InstallLater');
+  await page.click('#bannerAct'); assert.strictEqual((await calls('update_download')).length, 2);
   await u({ state: 'downloading', percent: 42 }); assert.strictEqual(await banner(), 'Downloading update… 42%');
   await page.click('#bMore'); assert.match(await page.textContent('.menu'), /Downloading… 42%/); await page.keyboard.press('Escape');
-  await u({ state: 'ready', version: '2.1.0' }); assert.strictEqual(await banner(), 'Version 2.1.0 is ready.Restart now');
+  await u({ state: 'ready', version: '2.1.0' }); assert.strictEqual(await banner(), 'Version 2.1.0 is ready.Restart nowLater');
+  await page.click('#bMore'); assert.strictEqual(await page.textContent('.menu button:first-child b'), 'Restart to update'); await page.keyboard.press('Escape');
   await page.click('#bannerAct'); assert.strictEqual((await calls('update_install')).length, 1);
   await u({ state: 'none', manual: false }); // a quiet background check says nothing
+  assert.ok(!(await page.$eval('#bMore', e => e.classList.contains('dot'))));
 
   // messages from the app
   await push('nudge', { kind: 'hour', sound: true, text: "It's 10:00. 5 reminders still open." });
