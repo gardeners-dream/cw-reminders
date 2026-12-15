@@ -14,6 +14,8 @@ use std::{env, fs, io};
 pub const APP_DIR_NAME: &str = "Sticky Reminders";
 /// yellow, green, orange, pink (urgent = red, Claude = blue)
 pub const COLOURS: i64 = 4;
+/// Colours that can be picked by hand: the four above, then blue.
+pub const PALETTE: i64 = 5;
 pub const REPEATS: [&str; 4] = ["daily", "weekdays", "weekly", "monthly"];
 /// Completed reminders are cleared this long after they were ticked (unless `prefs.autoClear` is false).
 pub const CLEAR_DONE_AFTER_MS: i64 = 7 * 86_400_000;
@@ -691,7 +693,9 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                 t.set("urgent", Value::from(truthy(Some(v))));
             }
             if let Some(c) = given("color").and_then(Value::as_i64) {
-                t.set("color", Value::from(c.rem_euclid(COLOURS)));
+                // Chosen by hand: the four paper colours or blue, and it then wins over Claude's blue.
+                t.set("color", Value::from(c.clamp(0, PALETTE - 1)));
+                t.set("colorSet", Value::from(true));
             }
             // These two can be cleared, with null (or "").
             if let Some(v) = op.get("due") {

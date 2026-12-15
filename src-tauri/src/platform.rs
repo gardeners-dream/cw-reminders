@@ -152,3 +152,69 @@ impl FolderWatch {
         true
     }
 }
+
+/// A red badge with a number in it (1–9, then 9+), for the taskbar button. `None` for 0.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn badge(n: usize) -> Option<tauri::image::Image<'static>> {
+    if n == 0 {
+        return None;
+    }
+    // 3×5 digits, one row per line, three bits per row (left to right).
+    const FONT: [[u8; 5]; 11] = [
+        [7, 5, 5, 5, 7], [2, 6, 2, 2, 7], [7, 1, 7, 4, 7], [7, 1, 7, 1, 7], [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7], [7, 4, 7, 5, 7], [7, 1, 1, 2, 2], [7, 5, 7, 5, 7], [7, 5, 7, 1, 7],
+        [0, 2, 7, 2, 0], // +
+    ];
+    const S: usize = 32;
+    let glyphs: Vec<usize> = if n > 9 { vec![9, 10] } else { vec![n] };
+    let scale = if glyphs.len() == 1 { 4 } else { 3 };
+    let gap = scale;
+    let text_w = glyphs.len() * 3 * scale + (glyphs.len() - 1) * gap;
+    let (x0, y0) = ((S - text_w) / 2, (S - 5 * scale) / 2);
+    let mut px = vec![0u8; S * S * 4];
+    let c = (S as f32 - 1.0) / 2.0;
+    for y in 0..S {
+        for x in 0..S {
+            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+            let a = (c + 0.5 - d).clamp(0.0, 1.0); // soft edge
+            let i = (y * S + x) * 4;
+            px[i..i + 4].copy_from_slice(&[0xe5, 0x48, 0x4d, (a * 255.0) as u8]);
+        }
+    }
+    for (k, g) in glyphs.iter().enumerate() {
+        let gx = x0 + k * (3 * scale + gap);
+        for (row, bits) in FONT[*g].iter().enumerate() {
+            for col in 0..3 {
+                if bits >> (2 - col) & 1 == 1 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let i = ((y0 + row * scale + dy) * S + gx + col * scale + dx) * 4;
+                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(tauri::image::Image::new_owned(px, S as u32, S as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn badge() {
+        assert!(super::badge(0).is_none());
+        for n in [1, 7, 12, 300] {
+            let b = super::badge(n).unwrap();
+            assert_eq!((b.width(), b.height(), b.rgba().len()), (32, 32, 32 * 32 * 4));
+            let white = b.rgba().chunks(4).filter(|p| p == &[255, 255, 255, 255]).count();
+            assert!(white > 40, "{n}: {white}");
+            if let Ok(dir) = std::env::var("BADGE_DIR") {
+                // P7 PAM, viewable with most image tools
+                let mut f = format!("P7\nWIDTH 32\nHEIGHT 32\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").into_bytes();
+                f.extend_from_slice(b.rgba());
+                std::fs::write(format!("{dir}/badge-{n}.pam"), f).unwrap();
+            }
+        }
+    }
+}

@@ -347,7 +347,8 @@ fn due_repeat_pause_and_tidying() {
     apply_op(&mut s, &json!({ "op": "update", "id": a.id(), "color": 2 }), now).unwrap();
     assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["color"], json!(2));
     apply_op(&mut s, &json!({ "op": "update", "id": a.id(), "color": 7 }), now).unwrap();
-    assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["color"], json!(3));
+    assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["color"], json!(4));
+    assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["colorSet"], json!(true));
 
     // repeating: ticking it brings it back next time round instead of finishing it
     let r = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Stock report every monday 9am" }, "parse": true }), now).unwrap().unwrap();

@@ -39,6 +39,8 @@ struct Update {
     manual: bool,
     manifest: Option<Manifest>,
     installer: Option<PathBuf>,
+    /// "Later" was pressed on the update banner: don't bring it back before this time.
+    later_until: Option<i64>,
 }
 
 struct Inner {
@@ -106,6 +108,16 @@ fn broadcast(app: &AppHandle) {
     let state = with(app, |i| i.state.to_value());
     push(app, "state", state);
     refresh_tray(app);
+    show_count(app);
+}
+
+/// How many are open, on the taskbar button (a small red badge) and in the window's title.
+fn show_count(app: &AppHandle) {
+    let Some(w) = window(app) else { return };
+    let open = with(app, |i| i.state.active_count());
+    let _ = w.set_title(&if open == 0 { "Sticky Reminders".to_string() } else { format!("Sticky Reminders ({open})") });
+    #[cfg(windows)]
+    let _ = w.set_overlay_icon(platform::badge(open));
 }
 
 /* ---------- window sizes on the primary display ---------- */
@@ -336,7 +348,8 @@ fn show(app: &AppHandle, focus: bool, mode: Option<&str>) {
 }
 
 fn present(app: &AppHandle, w: &WebviewWindow, focus: bool) {
-    if w.is_minimized().unwrap_or(false) {
+    // Without focus, showing it restores a minimised window too (without activating it).
+    if focus && w.is_minimized().unwrap_or(false) {
         let _ = w.unminimize();
     }
     if focus {
@@ -517,7 +530,7 @@ fn drain_inbox(app: &AppHandle) {
         return;
     }
     broadcast(app);
-    if !added.is_empty() {
+    if !added.is_empty() && !with(app, |i| i.state.prefs.paused(now)) {
         show(app, false, None);
         let text = if added.len() == 1 { format!("Claude added: {}", added[0]) } else { format!("Claude added {} reminders", added.len()) };
         push(app, "nudge", json!({ "kind": "claude", "text": text }));
@@ -526,15 +539,33 @@ fn drain_inbox(app: &AppHandle) {
 
 /* ---------- scheduled pop-ups and snoozes ---------- */
 
+/// Pop up without taking the keyboard from whatever the user is typing in: the window
+/// comes to the front, and a click on it gives it the keyboard as usual.
+fn pop_up(app: &AppHandle, kind: &str, text: String) {
+    let mode = current_mode(app);
+    let keep = is_showing(app) || ["centre", "full", "tall"].contains(&mode.as_str());
+    show(app, false, if keep { None } else { Some("corner") });
+    push(app, "nudge", json!({ "kind": kind, "sound": true, "text": text }));
+}
+
 fn tick(app: &AppHandle) {
     let now = core::now_ms();
-    let (woke, mode) = with(app, |i| (core::wake_due(&mut i.state, now), i.state.prefs.mode().to_string()));
-    if !woke.is_empty() {
+    let (woke, late, cleared, paused) = with(app, |i| {
+        let woke = core::wake_due(&mut i.state, now);
+        let late = core::escalate_overdue(&mut i.state, now);
+        (woke, late, core::clear_old_done(&mut i.state, now), i.state.prefs.paused(now))
+    });
+    if !woke.is_empty() || !late.is_empty() || cleared > 0 {
         persist(app);
         broadcast(app);
-        show(app, true, if ["centre", "full", "tall"].contains(&mode.as_str()) { None } else { Some("corner") });
+    }
+    // While pop-ups are paused, reminders still come back to the list, quietly.
+    if !late.is_empty() && !paused {
+        let text = if late.len() == 1 { format!("Overdue: {}", late[0].title()) } else { format!("{} reminders are overdue", late.len()) };
+        pop_up(app, "due", text);
+    } else if !woke.is_empty() && !paused {
         let text = if woke.len() == 1 { format!("Back from snooze: {}", woke[0].title()) } else { format!("{} reminders are back from snooze", woke.len()) };
-        push(app, "nudge", json!({ "kind": "snooze", "sound": true, "text": text }));
+        pop_up(app, "snooze", text);
     }
     let due = with(app, |i| {
         let d = core::due_nudge(&i.state.prefs, core::local(now), 10)?;
@@ -545,13 +576,12 @@ fn tick(app: &AppHandle) {
         })
     });
     if let Some((time, open)) = due {
-        show(app, true, if is_showing(app) { None } else { Some("corner") });
         let rest = match open {
             0 => "Nothing left. Enjoy the break.".to_string(),
             1 => "1 reminder still open.".to_string(),
             n => format!("{n} reminders still open."),
         };
-        push(app, "nudge", json!({ "kind": "hour", "sound": true, "text": format!("It's {}. {rest}", time.format("%H:%M")) }));
+        pop_up(app, "hour", format!("It's {}. {rest}", time.format("%H:%M")));
     }
 }
 
@@ -632,7 +662,7 @@ fn update_json(app: &AppHandle) -> Value {
     with(app, |i| {
         let u = &i.update;
         json!({ "state": if u.state.is_empty() { "idle" } else { u.state }, "version": u.version, "percent": u.percent, "error": u.error,
-                "manual": u.manual, "current": current, "supported": update_base().is_some() })
+                "manual": u.manual, "current": current, "supported": update_base().is_some(), "laterUntil": u.later_until })
     })
 }
 
@@ -729,10 +759,12 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         let label = match u.state {
             "ready" => format!("Restart to install {}", u.version.as_deref().unwrap_or("")),
             "downloading" => format!("Downloading update… {}%", u.percent),
+            "available" => format!("● Update available: install {}", u.version.as_deref().unwrap_or("")),
             _ => "Check for updates…".to_string(),
         };
         (p.mode().to_string(), p.nudges(), p.interval(), p.daily_time().to_string(), label, u.state == "downloading")
     });
+    let paused = with(app, |i| i.state.prefs.paused_until().filter(|p| *p > core::now_ms()));
     let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let check = |id: String, label: &str, on: bool| CheckMenuItem::with_id(app, id, label, true, on, None::<&str>);
     let sep = || PredefinedMenuItem::separator(app);
@@ -751,6 +783,17 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         (core::Interval::Daily, "daily", daily_label.as_str())];
     for (iv, id, label) in every {
         popup.append(&check(format!("every:{id}"), label, interval == iv)?)?;
+    }
+    popup.append(&sep()?)?;
+    match paused {
+        Some(until) => {
+            let label = format!("Resume (paused until {})", core::local(until).format("%a %H:%M"));
+            popup.append(&item("pause:off", &label)?)?;
+        }
+        None => {
+            popup.append(&item("pause:1h", "Pause for 1 hour")?)?;
+            popup.append(&item("pause:tomorrow", "Pause until tomorrow")?)?;
+        }
     }
     let version = MenuItem::with_id(app, "version", format!("Version {}", app.package_info().version), false, None::<&str>)?;
     let update = MenuItem::with_id(app, "update", update_label, !downloading, None::<&str>)?;
@@ -775,8 +818,18 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 fn refresh_tray(app: &AppHandle) {
     let Some(tray) = app.tray_by_id(TRAY) else { return };
-    let open = with(app, |i| i.state.active_count());
-    let _ = tray.set_tooltip(Some(format!("Sticky Reminders · {open} to do")));
+    let (open, paused, update) = with(app, |i| {
+        let paused = i.state.prefs.paused_until().filter(|p| *p > core::now_ms());
+        (i.state.active_count(), paused, matches!(i.update.state, "available" | "ready"))
+    });
+    let mut tip = format!("Sticky Reminders · {open} to do");
+    if let Some(p) = paused {
+        tip += &format!(" · pop-ups paused until {}", core::local(p).format("%H:%M"));
+    }
+    if update {
+        tip += " · update available";
+    }
+    let _ = tray.set_tooltip(Some(tip));
     if let Ok(menu) = build_menu(app) {
         let _ = tray.set_menu(Some(menu));
     }
@@ -812,6 +865,8 @@ fn on_menu(app: &AppHandle, id: &str) {
             if let Some(m) = id.strip_prefix("mode:") {
                 show(app, true, None);
                 set_mode(app, m, true);
+            } else if let Some(until) = id.strip_prefix("pause:") {
+                pause(app, if until == "off" { None } else { Some(until) });
             } else if let Some(iv) = id.strip_prefix("every:") {
                 pref(json!({ "interval": iv.parse::<i64>().map_or(json!("daily"), Value::from), "nudges": true }));
             }
@@ -949,6 +1004,30 @@ fn open_releases() {
     platform::open_url(&format!("{}/latest", update::RELEASES));
 }
 
+fn pause(app: &AppHandle, until: Option<&str>) {
+    act(app, &json!({ "op": "pause", "until": until }), false);
+    mark_nudged(app);
+}
+
+#[tauri::command(rename = "pause")]
+fn pause_command(app: AppHandle, until: Option<String>) {
+    pause(&app, until.as_deref())
+}
+
+/// What a new reminder's text would turn into, for the hint under the box.
+#[tauri::command]
+fn parse_preview(app: AppHandle, text: String) -> Value {
+    let p = with(&app, |i| crate::natural::parse(&text, &i.state.prefs, core::now_ms()));
+    json!({ "title": p.title, "at": p.at, "due": p.due, "repeat": p.repeat })
+}
+
+/// "Later" on the update banner: leave it until tomorrow.
+#[tauri::command]
+fn update_later(app: AppHandle) {
+    let until = with(&app, |i| core::resolve_when(&json!("tomorrow"), &i.state.prefs, core::now_ms()).ok());
+    set_update(&app, |u| u.later_until = until);
+}
+
 #[tauri::command]
 fn connect_claude(app: AppHandle) {
     let (done, failed) = claude::connect(&claude::config_dirs(), &exe());
@@ -968,7 +1047,7 @@ fn first_run(state: &mut State) {
     }
     state.prefs.0.insert("welcomed".into(), json!(true));
     let now = core::now_ms();
-    for title in ["Drag notes by the ☰ handle to reprioritise", "Right-click a note to edit, mark urgent or delete", "Snooze with the clock: 1 hour, tomorrow or next week"] {
+    for title in ["Drag notes by the ☰ handle to reprioritise", "Right-click a note to edit, mark urgent or delete", "Type a time after a reminder: “call the bank at 3pm”, “VAT by friday”, “every monday”"] {
         let _ = core::apply_op(state, &json!({ "op": "add", "task": { "title": title, "note": "Tip" } }), now);
     }
 }
@@ -981,6 +1060,7 @@ fn setup(app: &AppHandle, hidden: bool) {
     let mut state = core::load(&paths.file);
     first_run(&mut state);
     core::wake_due(&mut state, core::now_ms());
+    core::clear_old_done(&mut state, core::now_ms());
     let autostart = state.prefs.autostart();
     let now = Instant::now();
     app.manage(Shared(Mutex::new(Inner {
@@ -1051,8 +1131,8 @@ fn setup(app: &AppHandle, hidden: bool) {
             tick(&app);
             follow_display(&app);
             unload_if_idle(&app);
-            // A quiet check shortly after start, then once a day.
-            let due = last_check.map_or(started.elapsed() > Duration::from_secs(60), |t| t.elapsed() > Duration::from_secs(24 * 3600));
+            // A quiet check shortly after start, then every four hours.
+            let due = last_check.map_or(started.elapsed() > Duration::from_secs(60), |t| t.elapsed() > Duration::from_secs(4 * 3600));
             if due {
                 last_check = Some(Instant::now());
                 check_updates(&app, false);
@@ -1071,7 +1151,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             init, ready, act_command, set_mode_command, hide_command, next_nudge, autostart, update_check, update_download,
-            update_install, start_drag, toggle_full, open_releases, connect_claude
+            update_install, start_drag, toggle_full, open_releases, connect_claude, pause_command, parse_preview, update_later
         ])
         .on_window_event(on_window_event)
         .setup(move |app| {
