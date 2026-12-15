@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 
 const WINDOW: &str = "main";
@@ -422,7 +421,7 @@ fn apply_prefs(app: &AppHandle, changed: &Value) {
         let _ = w.set_always_on_top(with(app, |i| i.state.prefs.on_top()));
     }
     if let Some(on) = changed.get("autostart") {
-        set_autostart(app, core::truthy(Some(on)));
+        set_autostart(core::truthy(Some(on)));
     }
     // Changing the schedule shouldn't fire a pop-up for a time that has just passed.
     if ["interval", "dailyTime", "startHour", "endHour"].iter().any(|k| changed.get(k).is_some()) {
@@ -513,16 +512,26 @@ fn mark_nudged(app: &AppHandle) {
 /// Only an installed copy registers itself; a development build never does.
 const INSTALLED: bool = cfg!(all(windows, not(debug_assertions)));
 
-fn set_autostart(app: &AppHandle, on: bool) {
-    if INSTALLED {
-        let auto = app.autolaunch();
-        let _ = if on { auto.enable() } else { auto.disable() };
+/// The per-user "run at sign-in" entry (HKCU\...\Run on Windows), named after the app.
+fn login_item() -> Option<auto_launch::AutoLaunch> {
+    auto_launch::AutoLaunchBuilder::new()
+        .set_app_name(core::APP_DIR_NAME)
+        .set_app_path(&exe().to_string_lossy())
+        .set_args(&["--login"])
+        .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
+        .build()
+        .ok()
+}
+
+fn set_autostart(on: bool) {
+    if let Some(item) = login_item().filter(|_| INSTALLED) {
+        let _ = if on { item.enable() } else { item.disable() };
     }
 }
 
 fn autostart_on(app: &AppHandle) -> bool {
     if INSTALLED {
-        app.autolaunch().is_enabled().unwrap_or(false)
+        login_item().is_some_and(|item| item.is_enabled().unwrap_or(false))
     } else {
         with(app, |i| i.state.prefs.autostart())
     }
@@ -944,7 +953,7 @@ fn setup(app: &AppHandle, hidden: bool) {
     thread::spawn(move || {
         if autostart {
             // Re-registered on every start so it always points at this copy of the exe.
-            set_autostart(&app, true);
+            set_autostart(true);
         }
         if INSTALLED {
             // Keep an existing Claude Desktop connection working across the move from 1.x.
@@ -982,7 +991,6 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, true, None)))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--login"])))
         .invoke_handler(tauri::generate_handler![
             init, ready, act_command, set_mode_command, hide_command, next_nudge, autostart, update_check, update_download,
             update_install, start_drag, toggle_full, open_releases, connect_claude

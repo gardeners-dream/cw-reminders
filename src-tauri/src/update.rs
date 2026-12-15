@@ -222,7 +222,7 @@ mod tests {
         let mut seen = vec![];
         let file = download(&base, &m, &dir, |p| seen.push(p)).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), installer);
-        assert!(file.ends_with("Setup-9.9.9.exe") && seen.first() == Some(&0) && seen.last() == Some(&100), "{seen:?}");
+        assert!(file.ends_with("Setup-9.9.9.exe") && seen.len() > 1 && seen.is_sorted() && seen.last() == Some(&100), "{seen:?}");
 
         // A download that doesn't match the published checksum is refused and removed.
         let bad = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(b"something else"));

@@ -1,8 +1,9 @@
 name: Build and publish Windows installer
 # Runs when package.json changes on main (or by hand from the Actions tab).
-# If no release exists yet for package.json's version, it builds the one-click
-# installer on Windows and publishes it as release vX.Y.Z (latest.yml + Setup.exe),
-# which installed copies pick up through "Check for updates".
+# If no release exists yet for package.json's version, it builds the installer
+# on Windows, checks it there (including an update from 1.0.2), and publishes it
+# as release vX.Y.Z (Sticky-Reminders-Setup-X.Y.Z.exe + latest.yml), which
+# installed copies pick up through "Check for updates".
 on:
   push:
     branches: [main]
@@ -13,11 +14,14 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Is this version already released?
         id: ver
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -36,15 +40,44 @@ jobs:
         uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - if: steps.ver.outputs.skip == 'false'
-        run: npm ci
+        uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
       - if: steps.ver.outputs.skip == 'false'
-        run: npm test
+        run: bash scripts/ci-run.sh npm ci
+      - if: steps.ver.outputs.skip == 'false'
+        name: Tests
+        run: bash scripts/ci-run.sh cargo test --release --manifest-path src-tauri/Cargo.toml
       - if: steps.ver.outputs.skip == 'false'
         name: Build installer
-        run: npx electron-builder --win nsis --x64 --publish never
+        run: bash scripts/ci-run.sh npx tauri build
+      - if: steps.ver.outputs.skip == 'false'
+        name: Name the installer and write latest.yml
+        run: |
+          V="${{ steps.ver.outputs.tag }}"; V="${V#v}"
+          mkdir -p dist
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe "dist/Sticky-Reminders-Setup-$V.exe"
+          bash scripts/ci-run.sh node scripts/make-latest-yml.js "dist/Sticky-Reminders-Setup-$V.exe" "$V"
+          echo "INSTALLER=dist/Sticky-Reminders-Setup-$V.exe" >> "$GITHUB_ENV"
+      - if: steps.ver.outputs.skip == 'false'
+        name: Fetch version 1.0.2 to update from
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download v1.0.2 --repo "$GITHUB_REPOSITORY" --pattern 'Sticky-Reminders-Setup-1.0.2.exe' --dir old || echo "::warning::Could not download 1.0.2; the update-from-1.0.2 check will be skipped"
+      - if: steps.ver.outputs.skip == 'false'
+        name: Check the installer on this machine before publishing it
+        shell: pwsh
+        run: |
+          $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
+          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt
+      - if: always() && steps.ver.outputs.skip == 'false'
+        name: Report
+        run: |
+          [ -f windows-check.txt ] || exit 0
+          cat windows-check.txt >> "$GITHUB_STEP_SUMMARY"
+          body=$(tr -d '\r' < windows-check.txt | sed 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
+          if grep -q '^FAIL' windows-check.txt; then echo "::error title=Windows check::$body"; else echo "::notice title=Windows check::$body"; fi
       - if: steps.ver.outputs.skip == 'false'
         name: Publish release ${{ steps.ver.outputs.tag }}
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,7 +85,7 @@ jobs:
           V="${{ steps.ver.outputs.tag }}"
           gh release create "$V" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Sticky Reminders ${V#v}" \
             --notes "Download **Sticky-Reminders-Setup-${V#v}.exe** to install. Installed copies update themselves via Check for updates." \
-            dist/Sticky-Reminders-Setup-*.exe dist/Sticky-Reminders-Setup-*.exe.blockmap dist/latest.yml
+            dist/Sticky-Reminders-Setup-*.exe dist/latest.yml
       - if: always() && steps.ver.outputs.skip == 'false'
         uses: actions/upload-artifact@v4
         with:
@@ -60,4 +93,5 @@ jobs:
           path: |
             dist/*.exe
             dist/latest.yml
+            windows-check.txt
           if-no-files-found: ignore

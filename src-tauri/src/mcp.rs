@@ -209,7 +209,7 @@ pub fn run() {
             Ok(_) => {}
         }
         let text = String::from_utf8_lossy(&buf);
-        let text = text.trim();
+        let text = text.trim().trim_start_matches('\u{feff}');
         if text.is_empty() {
             continue;
         }

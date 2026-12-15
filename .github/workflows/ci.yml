@@ -1,0 +1,87 @@
+name: Check the slim build (no release)
+# Builds the Windows installer on pushes to the slim branch and checks it on a
+# real Windows machine. Nothing is published: the installer is kept as a build
+# artifact, and the results are attached to the commit as annotations.
+on:
+  push:
+    branches: [slim]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - run: bash scripts/ci-run.sh npm ci
+      - name: Tests (core logic, Claude server, updater)
+        run: bash scripts/ci-run.sh cargo test --release --manifest-path src-tauri/Cargo.toml
+      - name: Build installer
+        run: bash scripts/ci-run.sh npx tauri build
+      - name: Name the installer and write latest.yml
+        run: |
+          V=$(node -p "require('./package.json').version")
+          mkdir -p dist
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe "dist/Sticky-Reminders-Setup-$V.exe"
+          bash scripts/ci-run.sh node scripts/make-latest-yml.js "dist/Sticky-Reminders-Setup-$V.exe" "$V"
+          echo "INSTALLER=dist/Sticky-Reminders-Setup-$V.exe" >> "$GITHUB_ENV"
+          echo "::notice title=Installer::Sticky-Reminders-Setup-$V.exe is $(stat -c %s "dist/Sticky-Reminders-Setup-$V.exe") bytes; sticky-reminders.exe is $(stat -c %s src-tauri/target/release/sticky-reminders.exe) bytes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sticky-Reminders-Setup
+          path: |
+            dist/*.exe
+            dist/latest.yml
+      - name: Fetch version 1.0.2 to update from
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download v1.0.2 --repo "$GITHUB_REPOSITORY" --pattern 'Sticky-Reminders-Setup-1.0.2.exe' --dir old || echo "::warning::Could not download 1.0.2; the update-from-1.0.2 check will be skipped"
+      - name: Install, update from 1.0.2, measure, uninstall
+        shell: pwsh
+        run: |
+          $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
+          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt
+      - name: Report
+        if: always()
+        run: |
+          [ -f windows-check.txt ] || exit 0
+          cat windows-check.txt >> "$GITHUB_STEP_SUMMARY"
+          body=$(tr -d '\r' < windows-check.txt | sed 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
+          if grep -q '^FAIL' windows-check.txt; then echo "::error title=Windows check::$body"; else echo "::notice title=Windows check::$body"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-check
+          path: windows-check.txt
+          if-no-files-found: ignore
+  linux:
+    name: Tests on Linux, interface in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - name: System libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
+      - run: bash scripts/ci-run.sh npm ci
+      - run: bash scripts/ci-run.sh cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Interface tests
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+          bash scripts/ci-run.sh node test/ui.test.js
