@@ -106,3 +106,49 @@ pub fn open_url(url: &str) {
 pub fn copy_text(text: &str) -> bool {
     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
 }
+
+/// Waits for something to appear in a folder without polling it (Windows asks
+/// the file system to say when; elsewhere this is a one-second sleep).
+pub struct FolderWatch {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl FolderWatch {
+    pub fn new(dir: &Path) -> FolderWatch {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_FILE_NAME};
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            FolderWatch { handle: unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) } }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            FolderWatch {}
+        }
+    }
+
+    /// Returns when a file was added, renamed or removed (true), or after `timeout` (false).
+    /// If watching isn't possible it behaves like the one-second sleep and says true.
+    pub fn wait(&self, timeout: std::time::Duration) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+            use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                let changed = unsafe { WaitForSingleObject(self.handle, timeout.as_millis().min(60_000) as u32) } == WAIT_OBJECT_0;
+                if changed && unsafe { FindNextChangeNotification(self.handle) } != 0 {
+                    return true;
+                }
+                if !changed {
+                    return false;
+                }
+            }
+        }
+        std::thread::sleep(timeout.min(std::time::Duration::from_secs(1)));
+        true
+    }
+}

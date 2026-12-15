@@ -11,7 +11,7 @@ A small Windows desktop app for reminders that pop up on a schedule, in a sticky
 
 ## How it fits together
 
-Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web view already in Windows (WebView2) to draw the same HTML/CSS/JS interface as version 1, instead of shipping its own browser. The installer is about 2 MB.
+Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web view already in Windows (WebView2) to draw the same HTML/CSS/JS interface as version 1, instead of shipping its own browser. The installer is about 1.4 MB (version 1 was 116 MB).
 
 | File | What it does |
 |---|---|

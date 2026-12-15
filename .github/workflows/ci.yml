@@ -75,9 +75,6 @@ jobs:
       - name: Screenshot v2-claude-added (attached as text, so it can be read without downloading the artifact)
         if: always()
         run: node scripts/ci-annotate.js "Screenshot v2-claude-added" shots/v2-claude-added.jpg --base64
-      - name: Screenshot v2-quiet (attached as text, so it can be read without downloading the artifact)
-        if: always()
-        run: node scripts/ci-annotate.js "Screenshot v2-quiet" shots/v2-quiet.jpg --base64
       - uses: actions/upload-artifact@v4
         if: always()
         with:

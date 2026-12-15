@@ -88,16 +88,32 @@ pub fn connect(dirs: &[PathBuf], exe: &Path) -> (Vec<String>, Vec<String>) {
     (done, failed)
 }
 
-/// If Claude Desktop is already connected but its entry runs something else
-/// (the 1.x versions ran their own exe with a script), point it at this exe.
-/// Files without our entry are left alone. Returns how many were fixed.
+/// Does a registered server entry still run a copy of this app that is no longer
+/// there? True for the form the 1.x versions wrote (their exe run as a script
+/// host), and for one of our exes that has since moved. An entry the user has
+/// pointed somewhere of their own is not ours to change.
+fn is_stale(entry: &Value, exe: &Path) -> bool {
+    let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
+    if command.eq_ignore_ascii_case(&exe.to_string_lossy()) {
+        return false;
+    }
+    let script = entry.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.ends_with("mcp-server.js"))));
+    let version_1 = script || entry.get("env").and_then(|e| e.get("ELECTRON_RUN_AS_NODE")).is_some();
+    let name = command.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    let ours_but_gone = matches!(name.as_str(), "sticky-reminders.exe" | "sticky reminders.exe" | "sticky-reminders") && !Path::new(command).exists();
+    version_1 || ours_but_gone
+}
+
+/// If Claude Desktop is connected but its entry runs a copy of the app that has
+/// gone (see `is_stale`), point it at this exe. Files without such an entry are
+/// left alone. Returns how many were fixed.
 pub fn repair(dirs: &[PathBuf], exe: &Path) -> usize {
     let mut fixed = 0;
     for d in dirs {
         let f = d.join("claude_desktop_config.json");
         let Ok(cfg) = read_config(&f) else { continue };
         match cfg.get("mcpServers").and_then(|s| s.get(SERVER_NAME)) {
-            Some(entry) if *entry != mcp_entry(exe) => {}
+            Some(entry) if is_stale(entry, exe) => {}
             _ => continue,
         }
         if write_entry(&f, cfg, exe).is_ok() {
@@ -107,14 +123,11 @@ pub fn repair(dirs: &[PathBuf], exe: &Path) -> usize {
     fixed
 }
 
-/// True if Claude Code (`~/.claude.json`) has our server registered with a
-/// command other than this exe, which means it still points at an old version.
+/// True if Claude Code (`~/.claude.json`) has our server registered in a way
+/// that no longer works (see `is_stale`).
 pub fn claude_code_is_stale(home: &Path, exe: &Path) -> bool {
     let Ok(cfg) = read_config(&home.join(".claude.json")) else { return false };
-    match cfg.get("mcpServers").and_then(|s| s.get(SERVER_NAME)).and_then(|e| e.get("command")) {
-        Some(Value::String(c)) => !c.eq_ignore_ascii_case(&exe.to_string_lossy()),
-        _ => false,
-    }
+    cfg.get("mcpServers").and_then(|s| s.get(SERVER_NAME)).is_some_and(|e| is_stale(e, exe))
 }
 
 #[cfg(test)]
@@ -153,6 +166,14 @@ mod tests {
         assert!(cfg["theme"] == "dark" && cfg["mcpServers"]["other"]["command"] == "npx");
         assert_eq!(std::fs::read_to_string(store.join("claude_desktop_config.json.bak")).unwrap(), old);
         assert_eq!(repair(&dirs, exe), 0); // already right
+        // An entry the user set up their own way is not touched.
+        let own = r#"{"mcpServers":{"sticky-reminders":{"command":"wsl.exe","args":["some","wrapper"]}}}"#;
+        std::fs::write(store.join("claude_desktop_config.json"), own).unwrap();
+        assert_eq!(repair(&dirs, exe), 0);
+        assert_eq!(std::fs::read_to_string(store.join("claude_desktop_config.json")).unwrap(), own);
+        // One of our exes that has moved away is.
+        std::fs::write(store.join("claude_desktop_config.json"), r#"{"mcpServers":{"sticky-reminders":{"command":"D:\\Old place\\sticky-reminders.exe","args":["--mcp"]}}}"#).unwrap();
+        assert_eq!(repair(&dirs, exe), 1);
 
         // Connect: creates the main file, updates existing extra folders, skips missing ones.
         let (done, failed) = connect(&dirs, exe);

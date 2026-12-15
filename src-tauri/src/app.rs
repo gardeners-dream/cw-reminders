@@ -242,6 +242,15 @@ fn create_window(app: &AppHandle) {
         .min_inner_size(320.0, 220.0)
         .inner_size(607.0, 329.0)
         .always_on_top(on_top)
+        // Web view switches (Windows). The first two lines are what Tauri sets by default; the
+        // rest stop the web view's own background chores (update checks, syncing, reporting),
+        // none of which a page that only ever shows local files needs. On a Windows test
+        // machine this cut idle CPU with the window showing to about a third.
+        .additional_browser_args(concat!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+            " --autoplay-policy=no-user-gesture-required",
+            " --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings"
+        ))
         // The page gets its data with the window, so it can draw without asking first.
         .initialization_script(format!("window.__SR_INIT__={};", first_draw(app)))
         // Only the app's own page may load here.
@@ -996,16 +1005,23 @@ fn setup(app: &AppHandle, hidden: bool) {
             }
             let _ = std::fs::remove_dir_all(update::download_dir());
         }
-        let (started, mut last_check, mut n) = (Instant::now(), None::<Instant>, 0u64);
+        // From here on the app mostly sleeps: it wakes when Claude drops a change in the
+        // inbox, and every five seconds to see whether a pop-up or a snoozed reminder is due.
+        const EVERY: Duration = Duration::from_secs(5);
+        let inbox = platform::FolderWatch::new(&with(&app, |i| i.paths.inbox.clone()));
+        let (started, mut last_check, mut last_tick) = (Instant::now(), None::<Instant>, Instant::now());
         loop {
-            thread::sleep(Duration::from_secs(1));
-            n += 1;
-            drain_inbox(&app);
-            if n % 5 == 0 {
-                tick(&app);
-                follow_display(&app);
-                unload_if_idle(&app);
+            if inbox.wait(EVERY.saturating_sub(last_tick.elapsed())) {
+                drain_inbox(&app);
             }
+            if last_tick.elapsed() < EVERY {
+                continue;
+            }
+            last_tick = Instant::now();
+            drain_inbox(&app); // in case a change was missed
+            tick(&app);
+            follow_display(&app);
+            unload_if_idle(&app);
             // A quiet check shortly after start, then once a day.
             let due = last_check.map_or(started.elapsed() > Duration::from_secs(60), |t| t.elapsed() > Duration::from_secs(24 * 3600));
             if due {

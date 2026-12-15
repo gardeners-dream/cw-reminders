@@ -373,21 +373,11 @@ Stage 'The new version, measured' {
   }
 }
 
-Stage 'Experiment: the web view told to skip its background chores' {
-  # WebView2 reads extra switches from this variable. If they help, they can be built into the app.
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings'
-  try {
-    $p = Measure-App '2.x with quiet web view' $newExe 'sticky-reminders'
-    if ($p) { Shot $p 'v2-quiet' }
-  } finally { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '' }
-  StopAll 'sticky-reminders'
-  Start-Process $newExe
-}
-
 Stage 'Driving the real window with keyboard and mouse' {
   $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
   Say "main screen work area: $($wa.X),$($wa.Y) $($wa.Width)x$($wa.Height)"
   $p = Get-Process -Name 'sticky-reminders' | Select-Object -First 1
+  if (-not $p) { $p = Start-Process $newExe -PassThru }
   if ((WaitWindow $p 15000) -lt 0) { Start-Process $newExe; [void](WaitWindow $p 15000) }
   Start-Sleep -Seconds 2
   Soft (WaitRect $p (Expected 'corner')) "window is in the bottom-right corner: $(WinRect $p) (expected $(Expected 'corner'))"
@@ -405,7 +395,7 @@ Stage 'Driving the real window with keyboard and mouse' {
   Keys '{ESC}'
   Shot $p 'v2-typed'
   # Drag the title area to the middle of the screen: the window should snap to the centre size.
-  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 150; $y = [int]$r[1] + 22
+  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 100; $y = [int]$r[1] + 18
   Mouse $x $y 'down'
   $tx = $wa.X + [int]($wa.Width * 0.40); $ty = $wa.Y + [int]($wa.Height * 0.45)
   for ($i = 1; $i -le 20; $i++) { Mouse ($x + ($tx - $x) * $i / 20) ($y + ($ty - $y) * $i / 20); Start-Sleep -Milliseconds 25 }
@@ -416,7 +406,7 @@ Stage 'Driving the real window with keyboard and mouse' {
   Soft (WaitRect $p (Expected 'centre') 5000) "let go in the middle: snapped to centre: $(WinRect $p) (expected $(Expected 'centre'))"
   Soft ((Get-Content $file -Raw | ConvertFrom-Json).prefs.mode -eq 'centre') 'size remembered as centre'
   # Double-click the title: full screen, and back.
-  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 150; $y = [int]$r[1] + 22
+  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 100; $y = [int]$r[1] + 18
   Mouse $x $y 'click'; Start-Sleep -Milliseconds 60; Mouse $x $y 'click'
   Soft (WaitRect $p (Expected 'full')) "double-click on the title: full screen: $(WinRect $p)"
   Shot $p 'v2-full'
