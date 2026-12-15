@@ -14,6 +14,9 @@ use std::{env, fs, io};
 pub const APP_DIR_NAME: &str = "Sticky Reminders";
 /// yellow, green, orange, pink (urgent = red, Claude = blue)
 pub const COLOURS: i64 = 4;
+pub const REPEATS: [&str; 4] = ["daily", "weekdays", "weekly", "monthly"];
+/// Completed reminders are cleared this long after they were ticked (unless `prefs.autoClear` is false).
+pub const CLEAR_DONE_AFTER_MS: i64 = 7 * 86_400_000;
 
 pub type Res<T> = Result<T, String>;
 
@@ -137,6 +140,16 @@ impl Task {
     pub fn snooze_until(&self) -> Option<i64> {
         as_ms(self.0.get("snoozeUntil"))
     }
+    pub fn due(&self) -> Option<i64> {
+        as_ms(self.0.get("due"))
+    }
+    /// "daily", "weekdays", "weekly" or "monthly".
+    pub fn repeat(&self) -> Option<&str> {
+        self.0.get("repeat").and_then(Value::as_str).filter(|r| REPEATS.contains(r))
+    }
+    pub fn overdue(&self, now: i64) -> bool {
+        !self.done() && self.due().is_some_and(|d| d <= now)
+    }
     /// Open and not snoozed: what shows in the main list.
     pub fn is_active(&self) -> bool {
         !self.done() && self.snooze_until().is_none()
@@ -160,9 +173,11 @@ impl Task {
             let t = text(m.get("title"));
             m.insert("title".into(), Value::from(t));
         }
-        if let Some(Value::String(s)) = m.get("snoozeUntil") {
-            let ms = parse_iso(s.trim(), 8);
-            m.insert("snoozeUntil".into(), ms.map_or(Value::Null, Value::from));
+        for k in ["snoozeUntil", "due"] {
+            if let Some(Value::String(s)) = m.get(k) {
+                let ms = parse_iso(s.trim(), 8);
+                m.insert(k.into(), ms.map_or(Value::Null, Value::from));
+            }
         }
         Some(Task(m))
     }
@@ -216,6 +231,17 @@ impl Prefs {
     }
     pub fn daily_time(&self) -> &str {
         self.0.get("dailyTime").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("09:00")
+    }
+    /// Pop-ups are paused until this time.
+    pub fn paused_until(&self) -> Option<i64> {
+        as_ms(self.0.get("pausedUntil"))
+    }
+    pub fn paused(&self, now: i64) -> bool {
+        self.paused_until().is_some_and(|p| p > now)
+    }
+    /// On unless it has been switched off.
+    pub fn auto_clear(&self) -> bool {
+        self.0.get("autoClear") != Some(&Value::Bool(false))
     }
     pub fn interval(&self) -> Interval {
         match self.0.get("interval") {
@@ -433,8 +459,9 @@ pub fn resolve_when(spec: &Value, prefs: &Prefs, now: i64) -> Res<i64> {
         let t = to_ms(today.and_hms_opt(h, m, 0).unwrap_or_default());
         return Ok(if t <= now { to_ms((today + Duration::days(1)).and_hms_opt(h, m, 0).unwrap_or_default()) } else { t });
     }
-    parse_iso(shown.trim(), start as i64)
-        .ok_or_else(|| format!("Couldn't understand the time \"{shown}\". Use 1h, tomorrow, week, HH:MM or an ISO date-time."))
+    parse_iso(shown.trim(), start as i64).or_else(|| crate::natural::parse_when(&s, prefs, now)).ok_or_else(|| {
+        format!("Couldn't understand the time \"{shown}\". Use 1h, tomorrow, week, HH:MM, \"friday 3pm\", \"in 2 hours\" or an ISO date-time.")
+    })
 }
 
 /* ---------- changes ---------- */
@@ -482,6 +509,11 @@ fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64) -> Res<Task> {
         Some(v) if truthy(Some(v)) => Some(resolve_when(v, prefs, now)?),
         _ => None,
     };
+    let due = match t.get("due") {
+        Some(v) if truthy(Some(v)) => Some(resolve_when(v, prefs, now)?),
+        _ => None,
+    };
+    let repeat = repeat_value(t.get("repeat"))?;
     let mut m = Map::new();
     m.insert("id".into(), Value::from(if id.is_empty() { new_id() } else { id }));
     m.insert("title".into(), Value::from(clip(&title, 300)));
@@ -492,7 +524,73 @@ fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64) -> Res<Task> {
     m.insert("created".into(), Value::from(now));
     m.insert("done".into(), Value::from(false));
     m.insert("snoozeUntil".into(), snooze.map_or(Value::Null, Value::from));
-    Ok(Task(m))
+    if let Some(d) = due {
+        m.insert("due".into(), Value::from(d));
+    }
+    let mut task = Task(m);
+    if repeat.is_some() {
+        set_repeat(&mut task, repeat, prefs, now);
+    }
+    Ok(task)
+}
+
+/// `null`, "", "none", "off" or false mean no repeat.
+fn repeat_value(v: Option<&Value>) -> Res<Option<&'static str>> {
+    let r = text(v).trim().to_lowercase();
+    if !truthy(v) || matches!(r.as_str(), "" | "none" | "off" | "never" | "false") {
+        return Ok(None);
+    }
+    let r = match r.as_str() {
+        "day" | "every day" => "daily",
+        "weekday" | "every weekday" => "weekdays",
+        "week" | "every week" => "weekly",
+        "month" | "every month" => "monthly",
+        x => x,
+    };
+    REPEATS.iter().find(|x| **x == r).map(|x| Some(*x)).ok_or_else(|| format!("Unknown repeat \"{r}\". Use daily, weekdays, weekly or monthly."))
+}
+
+/// Start (or stop) repeating. `repeatFrom` is the first occurrence: its weekday, day of
+/// the month and time of day set the later ones.
+fn set_repeat(t: &mut Task, repeat: Option<&str>, prefs: &Prefs, now: i64) {
+    match repeat {
+        None => {
+            t.0.remove("repeat");
+            t.0.remove("repeatFrom");
+        }
+        Some(r) => {
+            let from = t.due().or(t.snooze_until()).unwrap_or_else(|| {
+                let start = prefs.start_hour().clamp(0, 23) as u32;
+                to_ms(local(now).date().and_hms_opt(start, 0, 0).unwrap_or_default())
+            });
+            t.set("repeat", Value::from(r));
+            t.set("repeatFrom", Value::from(from));
+        }
+    }
+}
+
+/// The next time a repeating reminder comes round, on a day after today.
+pub fn next_occurrence(repeat: &str, from: i64, now: i64) -> i64 {
+    let anchor = local(from);
+    let today = local(now).date();
+    let mut d = today + Duration::days(1);
+    let fits = |d: NaiveDate| match repeat {
+        "weekdays" => d.weekday().num_days_from_monday() < 5,
+        "weekly" => d.weekday() == anchor.weekday(),
+        "monthly" => {
+            // the same day of the month, or the month's last day if it is shorter
+            let last = (28..=31).rev().find(|n| d.with_day(*n).is_some()).unwrap_or(28);
+            d.day() == anchor.day().min(last)
+        }
+        _ => true,
+    };
+    for _ in 0..400 {
+        if fits(d) {
+            break;
+        }
+        d += Duration::days(1);
+    }
+    to_ms(d.and_time(anchor.time()))
 }
 
 /// Apply one change. Returns the affected reminder, if there is one.
@@ -503,9 +601,22 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
     let given = |k: &str| op.get(k).filter(|v| !v.is_null());
     match kind {
         "add" => {
-            let empty = Map::new();
-            let spec = op.get("task").and_then(Value::as_object).unwrap_or(&empty);
-            let task = make_task(spec, &state.prefs, now)?;
+            let mut spec = op.get("task").and_then(Value::as_object).cloned().unwrap_or_default();
+            if truthy(op.get("parse")) {
+                // Typed in the app: "call the bank at 3pm" and the like.
+                let p = crate::natural::parse(&text(spec.get("title")), &state.prefs, now);
+                spec.insert("title".into(), Value::from(p.title));
+                if let Some(at) = p.at {
+                    spec.insert("snoozeUntil".into(), Value::from(at));
+                }
+                if let Some(d) = p.due {
+                    spec.insert("due".into(), Value::from(d));
+                }
+                if let Some(r) = p.repeat {
+                    spec.insert("repeat".into(), Value::from(r));
+                }
+            }
+            let task = make_task(&spec, &state.prefs, now)?;
             if let Some(old) = state.tasks.iter().find(|t| t.id() == task.id()) {
                 return Ok(Some(old.clone())); // replayed op
             }
@@ -520,8 +631,26 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
         }
         "complete" => {
             let i = find(state, id)?;
+            let start = state.prefs.start_hour().clamp(0, 23) as u32;
             let t = &mut state.tasks[i];
             let done = op.get("done") != Some(&Value::Bool(false));
+            if let (true, Some(r)) = (done && !t.done(), t.repeat().map(str::to_string)) {
+                // Not finished for good: it comes back next time round.
+                let from = as_ms(t.0.get("repeatFrom")).or(t.due()).unwrap_or(now);
+                let next = next_occurrence(&r, from, now);
+                if t.due().is_some() {
+                    // Due at its time, shown from the start of that day.
+                    t.set("due", Value::from(next));
+                    t.0.remove("overdueAt");
+                    let day_start = to_ms(local(next).date().and_hms_opt(start, 0, 0).unwrap_or_default());
+                    t.set_snooze(Some(day_start.min(next)));
+                } else {
+                    t.set_snooze(Some(next));
+                }
+                t.set("lastDone", Value::from(now));
+                t.0.remove("returned");
+                return Ok(Some(t.clone()));
+            }
             t.set("done", Value::from(done));
             t.set("doneAt", if done { Value::from(now) } else { Value::Null });
             if done {
@@ -546,6 +675,7 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
         }
         "update" => {
             let i = find(state, id)?;
+            let prefs = state.prefs.clone();
             let t = &mut state.tasks[i];
             if let Some(v) = given("title") {
                 let v = text(Some(v)).trim().to_string();
@@ -560,7 +690,21 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
             if let Some(v) = given("urgent") {
                 t.set("urgent", Value::from(truthy(Some(v))));
             }
-            Ok(Some(t.clone()))
+            if let Some(c) = given("color").and_then(Value::as_i64) {
+                t.set("color", Value::from(c.rem_euclid(COLOURS)));
+            }
+            // These two can be cleared, with null (or "").
+            if let Some(v) = op.get("due") {
+                let due = if truthy(Some(v)) { Some(resolve_when(v, &prefs, now)?) } else { None };
+                let t = &mut state.tasks[i];
+                t.set("due", due.map_or(Value::Null, Value::from));
+                t.0.remove("overdueAt");
+            }
+            if let Some(v) = op.get("repeat") {
+                let r = repeat_value(Some(v))?;
+                set_repeat(&mut state.tasks[i], r, &prefs, now);
+            }
+            Ok(Some(state.tasks[i].clone()))
         }
         "delete" => {
             let i = find(state, id)?;
@@ -599,6 +743,15 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
             state.tasks = act;
             Ok(Some(t))
         }
+        "pause" => {
+            // Pop-ups pause until a time ("1h", "tomorrow"...); null resumes them.
+            let until = match op.get("until") {
+                Some(v) if truthy(Some(v)) => Value::from(resolve_when(v, &state.prefs, now)?),
+                _ => Value::Null,
+            };
+            state.prefs.0.insert("pausedUntil".into(), until);
+            Ok(None)
+        }
         "clearDone" => {
             state.tasks.retain(|t| !t.done());
             Ok(None)
@@ -630,13 +783,38 @@ pub fn wake_due(state: &mut State, now: i64) -> Vec<Task> {
     woke
 }
 
+/// Reminders whose due time has just passed turn urgent-red (in the page) and move to
+/// the top, once: after that they can be dragged like any other.
+pub fn escalate_overdue(state: &mut State, now: i64) -> Vec<Task> {
+    let newly = |t: &Task| t.is_active() && t.overdue(now) && !truthy(t.0.get("overdueAt"));
+    if !state.tasks.iter().any(newly) {
+        return vec![];
+    }
+    let (mut late, rest): (Vec<Task>, Vec<Task>) = std::mem::take(&mut state.tasks).into_iter().partition(newly);
+    for t in &mut late {
+        t.set("overdueAt", Value::from(now));
+    }
+    state.tasks = late.iter().cloned().chain(rest).collect();
+    late
+}
+
+/// Clear completed reminders ticked off more than a week ago. Returns how many went.
+pub fn clear_old_done(state: &mut State, now: i64) -> usize {
+    if !state.prefs.auto_clear() {
+        return 0;
+    }
+    let before = state.tasks.len();
+    state.tasks.retain(|t| !(t.done() && as_ms(t.0.get("doneAt")).is_some_and(|d| d < now - CLEAR_DONE_AFTER_MS)));
+    before - state.tasks.len()
+}
+
 /* ---------- pop-up schedule ---------- */
 // interval: 30, 60, 120 or 240 minutes, counted from startHour (so 30 = on the
 // hour and half past, 60 = on the hour) up to endHour:00, or "daily" at
 // dailyTime ("HH:MM"). Weekends are skipped unless prefs.weekends.
 
 pub fn is_nudge_time(prefs: &Prefs, d: NaiveDateTime) -> bool {
-    if !prefs.nudges() {
+    if !prefs.nudges() || prefs.paused_until().is_some_and(|p| to_ms(d) < p) {
         return false;
     }
     let day = d.weekday().num_days_from_sunday();

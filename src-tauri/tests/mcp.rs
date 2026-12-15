@@ -74,6 +74,18 @@ fn claude_can_manage_reminders() {
     assert!(t.contains("appearing"), "{t}");
     let (t, err) = srv.call("add_reminder", json!({ "title": "Bad time", "remind_at": "whenever" }));
     assert!(err && t.contains("Couldn't understand"), "{t}");
+    // Deadlines and repeats, in plain English.
+    let (t, err) = srv.call("add_reminder", json!({ "title": "VAT return", "due": "friday 5pm", "repeat": "monthly" }));
+    assert!(!err && t.contains(", due ") && t.contains(", repeating monthly."), "{t}");
+    let (t, err) = srv.call("add_reminder", json!({ "title": "Bad repeat", "repeat": "hourly" }));
+    assert!(err && t.contains("Unknown repeat"), "{t}");
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(t.contains("VAT return · added by Claude · due ") && t.contains(" · repeats monthly"), "{t}");
+    let (t, err) = srv.call("update_reminder", json!({ "id": "VAT", "due": "none", "repeat": "none" }));
+    assert!(!err, "{t}");
+    let (t, _) = srv.call("delete_reminder", json!({ "id": "VAT" }));
+    assert_eq!(t, "Deleted \"VAT return\".");
+    let vat_ops = 3;
     let (txt, _) = srv.call("list_reminders", json!({}));
     assert!(txt.starts_with("To do:\n1. ["), "{txt}");
     assert!(txt.find("Call the accountant").unwrap() < txt.find("Existing task").unwrap(), "Claude adds go on top");
@@ -85,7 +97,7 @@ fn claude_can_manage_reminders() {
     assert!(t.starts_with("Snoozed \"Call the accountant\" until "), "{t}");
     let (t, err) = srv.call("complete_reminder", json!({ "id": "nope" }));
     assert!(err && t.contains("No reminder matches"), "{t}");
-    assert_eq!(core::pending_ops(&p.inbox).len(), 4, "four changes queued for the app");
+    assert_eq!(core::pending_ops(&p.inbox).len(), 4 + vat_ops, "changes queued for the app");
     let (t, _) = srv.call("update_reminder", json!({ "id": "later", "title": "Later thing, renamed", "urgent": true }));
     assert_eq!(t, "Updated \"Later thing\".");
     let (t, _) = srv.call("complete_reminder", json!({ "id": "existing", "undo": true }));

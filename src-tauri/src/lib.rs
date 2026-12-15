@@ -6,6 +6,7 @@ pub mod claude;
 pub mod core;
 pub mod layout;
 pub mod mcp;
+pub mod natural;
 pub mod migrate;
 pub mod trace;
 pub mod update;

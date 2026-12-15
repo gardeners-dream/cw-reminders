@@ -261,3 +261,140 @@ fn inbox_round_trip() {
     assert!(ops[0].1.is_none() && ops[1].1.as_ref().unwrap()["op"] == "add");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn plain_english_times() {
+    let p = State::default().prefs;
+    let now = to_ms(at(14, 10, 58)); // Mon 14 Dec 2026 10:58
+    let read = |s: &str| {
+        let r = crate::natural::parse(s, &p, now);
+        (r.title, r.at.map(local), r.due.map(local), r.repeat)
+    };
+    let at_ = |s: &str| read(s).1;
+    assert_eq!(read("call the bank at 3pm"), ("call the bank".into(), Some(at(14, 15, 0)), None, None));
+    assert_eq!(at_("call the bank 3pm"), Some(at(14, 15, 0)));
+    assert_eq!(at_("call the bank at 3:30 pm"), Some(at(14, 15, 30)));
+    assert_eq!(at_("call the bank at 9"), Some(at(15, 9, 0))); // 9:00 has passed: tomorrow
+    assert_eq!(at_("call at 15:45"), Some(at(14, 15, 45)));
+    assert_eq!(at_("ring Sam tomorrow"), Some(at(15, 8, 0)));
+    assert_eq!(at_("ring Sam tomorrow at 2pm"), Some(at(15, 14, 0)));
+    assert_eq!(at_("ring Sam 2pm tomorrow"), Some(at(15, 14, 0)));
+    assert_eq!(at_("ring Sam friday"), Some(at(18, 8, 0)));
+    assert_eq!(at_("ring Sam on Friday."), Some(at(18, 8, 0)));
+    assert_eq!(at_("ring Sam monday 9am"), Some(at(21, 9, 0))); // today is Monday and 9am has passed
+    assert_eq!(at_("ring Sam monday 4pm"), Some(at(14, 16, 0)));
+    assert_eq!(at_("ring Sam monday morning"), Some(at(21, 8, 0)));
+    assert_eq!(at_("ring Sam this afternoon"), Some(at(14, 14, 0)));
+    assert_eq!(at_("ring Sam next week"), Some(at(21, 8, 0)));
+    assert_eq!(at_("ring Sam on fri"), Some(at(18, 8, 0)));
+    assert_eq!(at_("ring Sam at noon"), Some(at(14, 12, 0)));
+    assert_eq!(read("chase the quote in 2 hours").1, Some(local(now + 2 * 3_600_000)));
+    assert_eq!(read("chase the quote in an hour").0, "chase the quote");
+    assert_eq!(read("chase the quote in 30 mins").1, Some(local(now + 30 * 60_000)));
+    assert_eq!(read("chase the quote in 2h").1, Some(local(now + 2 * 3_600_000)));
+    // "by" means due, not hidden until then; no time means the end of the working day
+    assert_eq!(read("VAT return by friday"), ("VAT return".into(), None, Some(at(18, 17, 0)), None));
+    assert_eq!(read("VAT return by 4pm").2, Some(at(14, 16, 0)));
+    assert_eq!(read("VAT return by friday 12pm").2, Some(at(18, 12, 0)));
+    // repeats
+    assert_eq!(read("water the ferns every day"), ("water the ferns".into(), None, None, Some("daily")));
+    assert_eq!(read("stock report every monday 9am"), ("stock report".into(), Some(at(21, 9, 0)), None, Some("weekly")));
+    assert_eq!(read("timesheet weekdays").3, Some("weekdays"));
+    assert_eq!(read("timesheet every weekday at 4pm"), ("timesheet".into(), Some(at(14, 16, 0)), None, Some("weekdays")));
+    assert_eq!(read("pay rent monthly").3, Some("monthly"));
+    // left alone
+    for s in ["move the 3pm meeting forward", "buy 9 trays", "tomorrow", "at 3pm", "sun cream", "check the mon report", "call 0800 123456", "morning", "plant in the evening sun"] {
+        assert_eq!(read(s), (s.to_string(), None, None, None), "{s}");
+    }
+    // a time on its own (snooze menu, Claude)
+    let when = |s: &str| resolve_when(&json!(s), &p, now).map(local);
+    assert_eq!(when("monday morning"), Ok(at(21, 8, 0)));
+    assert_eq!(when("this afternoon"), Ok(at(14, 14, 0)));
+    assert_eq!(when("friday 3pm"), Ok(at(18, 15, 0)));
+    assert_eq!(when("in 2 hours"), Ok(local(now + 2 * 3_600_000)));
+    assert!(resolve_when(&json!("whenever"), &p, now).is_err());
+}
+
+#[test]
+fn due_repeat_pause_and_tidying() {
+    let mut s = State::default();
+    let now = to_ms(at(14, 10, 58)); // Mon 14 Dec 2026 10:58
+    // typed with a time: snoozed, title tidied
+    let t = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "call the bank at 3pm" }, "parse": true }), now).unwrap().unwrap();
+    assert_eq!((t.title(), t.snooze_until().map(local)), ("call the bank", Some(at(14, 15, 0))));
+    // without "parse" the text is kept as it is (Claude, or the user turned it off)
+    let t = add(&mut s, "call the bank at 3pm", json!({}), now).unwrap();
+    assert_eq!((t.title(), t.snooze_until()), ("call the bank at 3pm", None));
+
+    // due: shows now, goes red and to the top once it passes
+    let a = add(&mut s, "First", json!({}), now).unwrap();
+    let vat = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "VAT by 4pm" }, "parse": true }), now).unwrap().unwrap();
+    assert!(vat.is_active() && vat.due().map(local) == Some(at(14, 16, 0)) && !vat.overdue(now));
+    assert!(escalate_overdue(&mut s, now).is_empty());
+    let late = to_ms(at(14, 16, 1));
+    assert_eq!(escalate_overdue(&mut s, late).len(), 1);
+    assert_eq!(titles(&s)[0], "VAT");
+    assert!(escalate_overdue(&mut s, late + 60_000).is_empty(), "only once");
+    apply_op(&mut s, &json!({ "op": "move", "id": "VAT", "to": "bottom" }), late).unwrap();
+    assert!(escalate_overdue(&mut s, late + 120_000).is_empty(), "stays where it was dragged");
+    // changing or clearing the due time
+    apply_op(&mut s, &json!({ "op": "update", "id": "VAT", "due": "friday 12pm" }), late).unwrap();
+    assert_eq!(s.tasks[find(&s, Some(&json!("VAT"))).unwrap()].due().map(local), Some(at(18, 12, 0)));
+    apply_op(&mut s, &json!({ "op": "update", "id": "VAT", "due": null }), late).unwrap();
+    assert_eq!(s.tasks[find(&s, Some(&json!("VAT"))).unwrap()].due(), None);
+
+    // colour
+    apply_op(&mut s, &json!({ "op": "update", "id": a.id(), "color": 2 }), now).unwrap();
+    assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["color"], json!(2));
+    apply_op(&mut s, &json!({ "op": "update", "id": a.id(), "color": 7 }), now).unwrap();
+    assert_eq!(s.tasks[find(&s, Some(&json!(a.id()))).unwrap()].0["color"], json!(3));
+
+    // repeating: ticking it brings it back next time round instead of finishing it
+    let r = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Stock report every monday 9am" }, "parse": true }), now).unwrap().unwrap();
+    assert_eq!((r.repeat(), r.snooze_until().map(local)), (Some("weekly"), Some(at(21, 9, 0))));
+    let monday = to_ms(at(21, 9, 30));
+    wake_due(&mut s, monday);
+    let r = apply_op(&mut s, &json!({ "op": "complete", "id": "Stock report" }), monday).unwrap().unwrap();
+    assert!(!r.done());
+    assert_eq!(r.snooze_until().map(local), Some(at(28, 9, 0)));
+    let d = add(&mut s, "Timesheet", json!({ "repeat": "weekdays" }), now).unwrap();
+    let fri = to_ms(at(18, 16, 0));
+    let d = apply_op(&mut s, &json!({ "op": "complete", "id": d.id() }), fri).unwrap().unwrap();
+    assert_eq!(d.snooze_until().map(local), Some(at(21, 8, 0)), "skips the weekend");
+    let m = add(&mut s, "Pay rent", json!({ "repeat": "monthly", "due": "2026-12-31T12:00" }), now).unwrap();
+    let m = apply_op(&mut s, &json!({ "op": "complete", "id": m.id() }), to_ms(at(31, 13, 0))).unwrap().unwrap();
+    let jan31 = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+    assert_eq!(m.due().map(local), Some(jan31.and_hms_opt(12, 0, 0).unwrap()));
+    assert_eq!(m.snooze_until().map(local), Some(jan31.and_hms_opt(8, 0, 0).unwrap()));
+    assert_eq!(local(next_occurrence("monthly", m.due().unwrap(), m.due().unwrap())).date(), NaiveDate::from_ymd_opt(2027, 2, 28).unwrap());
+    apply_op(&mut s, &json!({ "op": "update", "id": m.id(), "repeat": null }), now).unwrap();
+    assert_eq!(s.tasks[find(&s, Some(&json!(m.id()))).unwrap()].repeat(), None);
+    assert!(apply_op(&mut s, &json!({ "op": "update", "id": m.id(), "repeat": "hourly" }), now).is_err());
+
+    // pause pop-ups
+    let p0 = s.prefs.clone();
+    assert!(is_nudge_time(&p0, at(14, 11, 0)));
+    apply_op(&mut s, &json!({ "op": "pause", "until": "1h" }), now).unwrap();
+    assert!(s.prefs.paused(now) && !is_nudge_time(&s.prefs, at(14, 11, 0)) && is_nudge_time(&s.prefs, at(14, 12, 0)));
+    assert_eq!(next_nudge(&s.prefs, at(14, 10, 58)), Some(at(14, 12, 0)));
+    apply_op(&mut s, &json!({ "op": "pause", "until": "tomorrow" }), now).unwrap();
+    assert_eq!(next_nudge(&s.prefs, at(14, 10, 58)), Some(at(15, 8, 0)));
+    apply_op(&mut s, &json!({ "op": "pause", "until": null }), now).unwrap();
+    assert!(!s.prefs.paused(now) && is_nudge_time(&s.prefs, at(14, 11, 0)));
+
+    // completed reminders go a week after they were ticked
+    let old = add(&mut s, "Old", json!({}), now).unwrap();
+    let new = add(&mut s, "New", json!({}), now).unwrap();
+    apply_op(&mut s, &json!({ "op": "complete", "id": old.id() }), now - 8 * 86_400_000).unwrap();
+    apply_op(&mut s, &json!({ "op": "complete", "id": new.id() }), now - 86_400_000).unwrap();
+    assert_eq!(clear_old_done(&mut s, now), 1);
+    assert!(find(&s, Some(&json!(old.id()))).is_err() && find(&s, Some(&json!(new.id()))).is_ok());
+    s.prefs.0.insert("autoClear".into(), json!(false));
+    apply_op(&mut s, &json!({ "op": "complete", "id": new.id(), "done": false }), now).unwrap();
+    apply_op(&mut s, &json!({ "op": "complete", "id": new.id() }), now - 9 * 86_400_000).unwrap();
+    assert_eq!(clear_old_done(&mut s, now), 0);
+
+    // all of it survives a save and load
+    let back = State::parse(&s.to_value().to_string()).unwrap();
+    assert_eq!(back, s);
+}

@@ -49,6 +49,12 @@ fn line(t: &Task, number: Option<usize>) -> String {
     if t.source() == "claude" {
         part("added by Claude".into());
     }
+    if let Some(d) = t.due() {
+        part(format!("{} {}", if t.overdue(core::now_ms()) { "OVERDUE, was due" } else { "due" }, fmt(d)));
+    }
+    if let Some(r) = t.repeat() {
+        part(format!("repeats {r}"));
+    }
     if let Some(u) = t.snooze_until() {
         part(format!("snoozed until {}", fmt(u)));
     }
@@ -65,7 +71,9 @@ pub fn tools() -> Value {
             "title": { "type": "string", "description": "What to do, short and specific" },
             "note": { "type": "string", "description": "Optional short detail, e.g. \"Today 3pm\" or \"before Friday\"" },
             "urgent": { "type": "boolean", "description": "Mark as urgent (red note)" },
-            "remind_at": { "type": "string", "description": "Optional: when it should appear. \"HH:MM\" (today, or tomorrow if passed), \"1h\", \"tomorrow\", \"week\", or ISO 8601 local date-time" },
+            "remind_at": { "type": "string", "description": "Optional: when it should appear (hidden until then). \"HH:MM\" (today, or tomorrow if passed), \"1h\", \"tomorrow\", \"week\", \"friday 3pm\", \"monday morning\", \"in 2 hours\", or ISO 8601 local date-time" },
+            "due": { "type": "string", "description": "Optional deadline, same formats as remind_at. The reminder shows now and turns red and moves to the top when it is overdue." },
+            "repeat": { "type": "string", "enum": ["daily", "weekdays", "weekly", "monthly"], "description": "Optional: make it recurring. Ticking it off brings it back next time round (weekly/monthly follow remind_at's or due's day; time of day follows them too)." },
             "position": { "type": "string", "enum": ["top", "bottom"], "description": "Where in the list. Default top." } },
             "required": ["title"] } },
         { "name": "list_reminders", "description": "List the user's reminders in priority order, with ids.",
@@ -74,8 +82,10 @@ pub fn tools() -> Value {
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "undo": { "type": "boolean", "description": "Re-open a completed reminder instead" } }, "required": ["id"] } },
         { "name": "snooze_reminder", "description": "Hide a reminder until a time, when it comes back to the top.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "until": { "type": "string", "description": "\"1h\", \"tomorrow\" (8am), \"week\" (8am in 7 days), \"HH:MM\" or ISO 8601 local date-time" } }, "required": ["id", "until"] } },
-        { "name": "update_reminder", "description": "Change a reminder's title, note or urgency.",
-          "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "note": { "type": "string" }, "urgent": { "type": "boolean" } }, "required": ["id"] } },
+        { "name": "update_reminder", "description": "Change a reminder's title, note, urgency, deadline or repeat.",
+          "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "note": { "type": "string" }, "urgent": { "type": "boolean" },
+            "due": { "type": "string", "description": "New deadline (same formats as add_reminder), or \"none\" to remove it" },
+            "repeat": { "type": "string", "enum": ["daily", "weekdays", "weekly", "monthly", "none"] } }, "required": ["id"] } },
         { "name": "move_reminder", "description": "Reprioritise: move an open reminder to \"top\", \"bottom\", \"up\", \"down\" or a 1-based position.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "to": { "type": "string" } }, "required": ["id", "to"] } },
         { "name": "delete_reminder", "description": "Delete a reminder permanently. Prefer complete_reminder unless the user asks to delete.",
@@ -101,9 +111,22 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
             if on("remind_at") {
                 task["snoozeUntil"] = json!(core::resolve_when(&a["remind_at"], &s.prefs, now)?);
             }
+            if on("due") {
+                task["due"] = json!(core::resolve_when(&a["due"], &s.prefs, now)?);
+            }
+            if on("repeat") {
+                task["repeat"] = a["repeat"].clone();
+            }
             let position = if a.get("position").and_then(Value::as_str) == Some("bottom") { "bottom" } else { "top" };
             let t = send(json!({ "op": "add", "task": task, "position": position }))?.ok_or("Nothing was added")?;
-            let when = t.snooze_until().map_or(".".into(), |u| format!(", appearing {}.", fmt(u)));
+            let mut when = t.snooze_until().map_or(String::new(), |u| format!(", appearing {}", fmt(u)));
+            if let Some(d) = t.due() {
+                when += &format!(", due {}", fmt(d));
+            }
+            if let Some(r) = t.repeat() {
+                when += &format!(", repeating {r}");
+            }
+            when.push('.');
             Ok(format!("Added [{}] \"{}\"{when}{ARRIVE}", t.id(), t.title()))
         }
         "list_reminders" => {
@@ -122,7 +145,10 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
         }
         "complete_reminder" => {
             let t = found()?;
-            send(json!({ "op": "complete", "id": t.id(), "done": !on("undo") }))?;
+            let after = send(json!({ "op": "complete", "id": t.id(), "done": !on("undo") }))?;
+            if let Some(next) = after.filter(|t| !on("undo") && !t.done()).and_then(|t| t.snooze_until()) {
+                return Ok(format!("Completed \"{}\". It repeats, so it comes back {}.", t.title(), fmt(next)));
+            }
             Ok(format!("{} \"{}\".", if on("undo") { "Re-opened" } else { "Completed" }, t.title()))
         }
         "snooze_reminder" => {
@@ -137,6 +163,13 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
             for k in ["title", "note", "urgent"] {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     op[k] = v.clone();
+                }
+            }
+            // "none" (or null) removes them.
+            for k in ["due", "repeat"] {
+                if let Some(v) = a.get(k) {
+                    let off = !core::truthy(Some(v)) || matches!(core::text(Some(v)).trim().to_lowercase().as_str(), "none" | "off" | "never");
+                    op[k] = if off { Value::Null } else { v.clone() };
                 }
             }
             send(op)?;
