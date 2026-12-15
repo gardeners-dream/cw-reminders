@@ -1,0 +1,698 @@
+//! Data model and every change (add, complete, snooze, move...), shared by the
+//! app and the Claude (MCP) server. No window or Tauri code in here, so all of
+//! it can be unit-tested.
+//!
+//! Reminders and settings are kept as the JSON objects read from disk, with
+//! typed accessors on top. Fields this version doesn't know about are written
+//! back untouched, so older and newer versions can share one `reminders.json`.
+
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
+
+pub const APP_DIR_NAME: &str = "Sticky Reminders";
+/// yellow, green, orange, pink (urgent = red, Claude = blue)
+pub const COLOURS: i64 = 4;
+
+pub type Res<T> = Result<T, String>;
+
+/* ---------- where things live ---------- */
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub fn home_dir() -> PathBuf {
+    env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `%APPDATA%\Sticky Reminders`, the same folder every earlier version used.
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = env_path("STICKY_REMINDERS_DIR") {
+        return d;
+    }
+    let base = env_path("APPDATA").unwrap_or_else(|| {
+        if cfg!(windows) {
+            home_dir().join("AppData").join("Roaming")
+        } else if cfg!(target_os = "macos") {
+            home_dir().join("Library").join("Application Support")
+        } else {
+            env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir().join(".config"))
+        }
+    });
+    base.join(APP_DIR_NAME)
+}
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub dir: PathBuf,
+    pub file: PathBuf,
+    pub inbox: PathBuf,
+}
+
+pub fn paths(dir: PathBuf) -> Paths {
+    Paths { file: dir.join("reminders.json"), inbox: dir.join("inbox"), dir }
+}
+
+pub fn new_id() -> String {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/* ---------- JSON helpers (JavaScript-style leniency for hand-edited files) ---------- */
+
+pub fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn as_ms(v: Option<&Value>) -> Option<i64> {
+    let n = v?.as_f64()?;
+    (n.is_finite() && n != 0.0).then_some(n as i64)
+}
+
+fn as_int(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Text of a value the way a title or id is expected: strings as they are, numbers printed.
+pub fn text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/* ---------- a reminder ---------- */
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task(pub Map<String, Value>);
+
+impl Task {
+    fn s(&self, k: &str) -> &str {
+        self.0.get(k).and_then(Value::as_str).unwrap_or("")
+    }
+    pub fn id(&self) -> &str {
+        self.s("id")
+    }
+    pub fn title(&self) -> &str {
+        self.s("title")
+    }
+    pub fn note(&self) -> &str {
+        self.s("note")
+    }
+    pub fn source(&self) -> &str {
+        self.s("source")
+    }
+    pub fn urgent(&self) -> bool {
+        truthy(self.0.get("urgent"))
+    }
+    pub fn done(&self) -> bool {
+        truthy(self.0.get("done"))
+    }
+    pub fn snooze_until(&self) -> Option<i64> {
+        as_ms(self.0.get("snoozeUntil"))
+    }
+    /// Open and not snoozed: what shows in the main list.
+    pub fn is_active(&self) -> bool {
+        !self.done() && self.snooze_until().is_none()
+    }
+    pub fn set(&mut self, k: &str, v: Value) {
+        self.0.insert(k.to_string(), v);
+    }
+    fn set_snooze(&mut self, until: Option<i64>) {
+        self.set("snoozeUntil", until.map_or(Value::Null, Value::from));
+    }
+
+    /// Accept a task read from disk. Anything that isn't an object is dropped;
+    /// odd-but-recoverable fields are tidied so the rest of the code can rely on them.
+    fn from_disk(v: Value) -> Option<Task> {
+        let Value::Object(mut m) = v else { return None };
+        if !matches!(m.get("id"), Some(Value::String(s)) if !s.is_empty()) {
+            let id = text(m.get("id"));
+            m.insert("id".into(), Value::from(if id.is_empty() { new_id() } else { id }));
+        }
+        if !matches!(m.get("title"), Some(Value::String(_))) {
+            let t = text(m.get("title"));
+            m.insert("title".into(), Value::from(t));
+        }
+        if let Some(Value::String(s)) = m.get("snoozeUntil") {
+            let ms = parse_iso(s.trim(), 8);
+            m.insert("snoozeUntil".into(), ms.map_or(Value::Null, Value::from));
+        }
+        Some(Task(m))
+    }
+}
+
+/* ---------- settings ---------- */
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Interval {
+    Minutes(i64),
+    Daily,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs(pub Map<String, Value>);
+
+impl Prefs {
+    pub fn get(&self, k: &str) -> Option<&Value> {
+        self.0.get(k)
+    }
+    pub fn on(&self, k: &str) -> bool {
+        truthy(self.0.get(k))
+    }
+    pub fn mode(&self) -> &str {
+        self.0.get("mode").and_then(Value::as_str).unwrap_or("corner")
+    }
+    pub fn nudges(&self) -> bool {
+        self.on("nudges")
+    }
+    pub fn weekends(&self) -> bool {
+        self.on("weekends")
+    }
+    pub fn sound(&self) -> bool {
+        self.on("sound")
+    }
+    pub fn on_top(&self) -> bool {
+        self.on("onTop")
+    }
+    pub fn snap(&self) -> bool {
+        self.on("snap")
+    }
+    /// On unless it has been switched off.
+    pub fn autostart(&self) -> bool {
+        self.0.get("autostart") != Some(&Value::Bool(false))
+    }
+    pub fn start_hour(&self) -> i64 {
+        as_int(self.0.get("startHour")).unwrap_or(8)
+    }
+    pub fn end_hour(&self) -> i64 {
+        as_int(self.0.get("endHour")).unwrap_or(17)
+    }
+    pub fn daily_time(&self) -> &str {
+        self.0.get("dailyTime").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("09:00")
+    }
+    pub fn interval(&self) -> Interval {
+        match self.0.get("interval") {
+            Some(Value::String(s)) if s == "daily" => Interval::Daily,
+            Some(Value::Number(n)) => match n.as_f64() {
+                Some(m) if [30.0, 60.0, 120.0, 240.0].contains(&m) => Interval::Minutes(m as i64),
+                _ => Interval::Minutes(60),
+            },
+            _ => Interval::Minutes(60),
+        }
+    }
+}
+
+/* ---------- the whole file ---------- */
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct State {
+    pub tasks: Vec<Task>,
+    pub prefs: Prefs,
+    /// `version` and any other top-level keys, kept as found.
+    pub rest: Map<String, Value>,
+}
+
+pub fn default_prefs() -> Map<String, Value> {
+    let Value::Object(m) = json!({
+        "mode": "corner", "nudges": true, "interval": 60, "dailyTime": "09:00", "weekends": false,
+        "startHour": 8, "endHour": 17, "sound": true, "onTop": false, "snap": true
+    }) else { unreachable!() };
+    m
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let mut rest = Map::new();
+        rest.insert("version".into(), json!(1));
+        State { tasks: vec![], prefs: Prefs(default_prefs()), rest }
+    }
+}
+
+impl State {
+    pub fn to_value(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("version".into(), self.rest.get("version").cloned().unwrap_or(json!(1)));
+        m.insert("tasks".into(), Value::Array(self.tasks.iter().map(|t| Value::Object(t.0.clone())).collect()));
+        m.insert("prefs".into(), Value::Object(self.prefs.0.clone()));
+        for (k, v) in &self.rest {
+            if k != "version" {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(m)
+    }
+
+    /// `None` if the text isn't a reminders file (not JSON, or not an object).
+    pub fn parse(raw: &str) -> Option<State> {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let Value::Object(mut m) = serde_json::from_str(raw).ok()? else { return None };
+        let tasks = match m.remove("tasks") {
+            Some(Value::Array(a)) => a.into_iter().filter_map(Task::from_disk).collect(),
+            _ => vec![],
+        };
+        let mut prefs = default_prefs();
+        if let Some(Value::Object(p)) = m.remove("prefs") {
+            for (k, v) in p {
+                prefs.insert(k, v);
+            }
+        }
+        if !m.contains_key("version") {
+            m.insert("version".into(), json!(1));
+        }
+        Some(State { tasks, prefs: Prefs(prefs), rest: m })
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| t.is_active())
+    }
+    pub fn active_count(&self) -> usize {
+        self.active().count()
+    }
+}
+
+/// Read the reminders file. A missing file gives the defaults; an unreadable
+/// one is copied aside (`.corrupt-<time>`) for recovery rather than lost.
+pub fn load(file: &Path) -> State {
+    let mut raw = None;
+    for attempt in 0..5 {
+        match fs::read(file) {
+            Ok(b) => {
+                raw = Some(b);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return State::default(),
+            // Briefly locked by a sync tool or virus scanner: try again before giving up.
+            Err(_) if attempt < 4 => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(_) => {}
+        }
+    }
+    if let Some(s) = raw.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(State::parse) {
+        return s;
+    }
+    let mut copy = file.as_os_str().to_owned();
+    copy.push(format!(".corrupt-{}", now_ms()));
+    let _ = fs::copy(file, PathBuf::from(copy));
+    State::default()
+}
+
+pub fn write_atomic(file: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), new_id()));
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, file).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+pub fn save(file: &Path, state: &State) -> io::Result<()> {
+    write_atomic(file, &serde_json::to_string_pretty(&state.to_value()).unwrap_or_default())
+}
+
+/* ---------- time ---------- */
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Wall-clock time on this computer for a timestamp.
+pub fn local(ms: i64) -> NaiveDateTime {
+    Local.timestamp_millis_opt(ms).single().map(|d| d.naive_local()).unwrap_or_default()
+}
+
+/// Timestamp for a wall-clock time on this computer (clock changes handled:
+/// a time that happens twice gives the first, one that never happens moves on an hour).
+pub fn to_ms(t: NaiveDateTime) -> i64 {
+    match Local.from_local_datetime(&t) {
+        chrono::LocalResult::Single(d) => d.timestamp_millis(),
+        chrono::LocalResult::Ambiguous(d, _) => d.timestamp_millis(),
+        chrono::LocalResult::None => Local
+            .from_local_datetime(&(t + Duration::hours(1)))
+            .earliest()
+            .map(|d| d.timestamp_millis())
+            .unwrap_or_else(|| t.and_utc().timestamp_millis()),
+    }
+}
+
+fn hh_mm(s: &str, seps: &[char]) -> Option<(u32, u32)> {
+    let (h, m) = s.split_once(seps)?;
+    let ok = |x: &str, min: usize| x.len() >= min && x.len() <= 2 && x.bytes().all(|b| b.is_ascii_digit());
+    (ok(h, 1) && ok(m, 2)).then(|| (h.parse().unwrap(), m.parse().unwrap()))
+}
+
+/// ISO 8601: `2026-12-20T15:30`, with optional seconds, and optional `Z` or
+/// `+01:00` (no zone = this computer's time). A date alone means that day at `start_hour`.
+fn parse_iso(s: &str, start_hour: i64) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 10 || !s.is_ascii() {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()?;
+    if b.len() == 10 {
+        return Some(to_ms(date.and_hms_opt(start_hour.clamp(0, 23) as u32, 0, 0)?));
+    }
+    if !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let rest = &s[11..];
+    let zone_at = rest.find(['Z', 'z', '+']).or_else(|| rest.rfind('-'));
+    let (clock, zone) = match zone_at {
+        Some(i) => (&rest[..i], Some(&rest[i..])),
+        None => (rest, None),
+    };
+    let time = ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"].iter().find_map(|f| NaiveTime::parse_from_str(clock, f).ok())?;
+    let t = date.and_time(time);
+    match zone {
+        None => Some(to_ms(t)),
+        Some(z) if z.eq_ignore_ascii_case("z") => Some(t.and_utc().timestamp_millis()),
+        Some(z) => {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let d: String = z[1..].chars().filter(|c| *c != ':').collect();
+            if !(d.len() == 2 || d.len() == 4) || !d.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let h: i64 = d[..2].parse().ok()?;
+            let m: i64 = if d.len() == 4 { d[2..].parse().ok()? } else { 0 };
+            Some(t.and_utc().timestamp_millis() - sign * (h * 60 + m) * 60_000)
+        }
+    }
+}
+
+/// Turn "1h", "tomorrow", "week", "15:30", an ISO date or a number into a timestamp.
+pub fn resolve_when(spec: &Value, prefs: &Prefs, now: i64) -> Res<i64> {
+    if let Value::Number(n) = spec {
+        if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+            return Ok(f as i64);
+        }
+    }
+    let shown = text(Some(spec));
+    let s = shown.trim().to_lowercase();
+    let start = prefs.start_hour().clamp(0, 23) as u32;
+    let at = |days: i64| to_ms((local(now).date() + Duration::days(days)).and_hms_opt(start, 0, 0).unwrap_or_default());
+    match s.as_str() {
+        "1h" | "hour" | "in 1 hour" => return Ok(now + 3_600_000),
+        "tomorrow" | "day" | "1d" => return Ok(at(1)),
+        "week" | "next week" | "1w" => return Ok(at(7)),
+        _ => {}
+    }
+    if let Some((h, m)) = hh_mm(&s, &[':', '.']) {
+        if h > 23 || m > 59 {
+            return Err(format!("\"{shown}\" is not a valid time"));
+        }
+        let today = local(now).date();
+        let t = to_ms(today.and_hms_opt(h, m, 0).unwrap_or_default());
+        return Ok(if t <= now { to_ms((today + Duration::days(1)).and_hms_opt(h, m, 0).unwrap_or_default()) } else { t });
+    }
+    parse_iso(shown.trim(), start as i64)
+        .ok_or_else(|| format!("Couldn't understand the time \"{shown}\". Use 1h, tomorrow, week, HH:MM or an ISO date-time."))
+}
+
+/* ---------- changes ---------- */
+
+/// Find by id, id prefix, or a unique piece of the title. Returns the index.
+pub fn find(state: &State, reference: Option<&Value>) -> Res<usize> {
+    let shown = text(reference);
+    let r = shown.trim().to_lowercase();
+    if r.is_empty() {
+        return Err("No reminder given".into());
+    }
+    let t = &state.tasks;
+    if let Some(i) = t.iter().position(|t| t.id() == r) {
+        return Ok(i);
+    }
+    let by_prefix: Vec<usize> = (0..t.len()).filter(|&i| t[i].id().starts_with(&r)).collect();
+    if by_prefix.len() == 1 {
+        return Ok(by_prefix[0]);
+    }
+    let m: Vec<usize> = (0..t.len()).filter(|&i| t[i].title().to_lowercase().contains(&r)).collect();
+    let open: Vec<usize> = m.iter().copied().filter(|&i| !t[i].done()).collect();
+    match (open.len(), m.len()) {
+        (1, _) => Ok(open[0]),
+        (_, 1) => Ok(m[0]),
+        (_, 0) => Err(format!("No reminder matches \"{shown}\"")),
+        (_, n) => Err(format!("\"{shown}\" matches {n} reminders; use the id instead")),
+    }
+}
+
+fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64) -> Res<Task> {
+    let title = text(t.get("title")).trim().to_string();
+    if title.is_empty() {
+        return Err("A reminder needs a title".into());
+    }
+    let id = text(t.get("id"));
+    let colour = match t.get("color").and_then(Value::as_f64) {
+        Some(c) if c.fract() == 0.0 => c as i64,
+        _ => {
+            let mut b = [0u8; 1];
+            let _ = getrandom::fill(&mut b);
+            b[0] as i64 % COLOURS
+        }
+    };
+    let snooze = match t.get("snoozeUntil") {
+        Some(v) if truthy(Some(v)) => Some(resolve_when(v, prefs, now)?),
+        _ => None,
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), Value::from(if id.is_empty() { new_id() } else { id }));
+    m.insert("title".into(), Value::from(clip(&title, 300)));
+    m.insert("note".into(), Value::from(clip(&text(t.get("note")), 200)));
+    m.insert("urgent".into(), Value::from(truthy(t.get("urgent"))));
+    m.insert("source".into(), Value::from(if t.get("source").and_then(Value::as_str) == Some("claude") { "claude" } else { "me" }));
+    m.insert("color".into(), Value::from(colour));
+    m.insert("created".into(), Value::from(now));
+    m.insert("done".into(), Value::from(false));
+    m.insert("snoozeUntil".into(), snooze.map_or(Value::Null, Value::from));
+    Ok(Task(m))
+}
+
+/// Apply one change. Returns the affected reminder, if there is one.
+pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
+    let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+    let id = op.get("id");
+    // A field counts as given only if it is there and not null.
+    let given = |k: &str| op.get(k).filter(|v| !v.is_null());
+    match kind {
+        "add" => {
+            let empty = Map::new();
+            let spec = op.get("task").and_then(Value::as_object).unwrap_or(&empty);
+            let task = make_task(spec, &state.prefs, now)?;
+            if let Some(old) = state.tasks.iter().find(|t| t.id() == task.id()) {
+                return Ok(Some(old.clone())); // replayed op
+            }
+            let t = &mut state.tasks;
+            let at = if op.get("position").and_then(Value::as_str) == Some("top") {
+                t.iter().position(Task::is_active).unwrap_or(0)
+            } else {
+                t.iter().rposition(Task::is_active).map_or(0, |i| i + 1)
+            };
+            t.insert(at, task.clone());
+            Ok(Some(task))
+        }
+        "complete" => {
+            let i = find(state, id)?;
+            let t = &mut state.tasks[i];
+            let done = op.get("done") != Some(&Value::Bool(false));
+            t.set("done", Value::from(done));
+            t.set("doneAt", if done { Value::from(now) } else { Value::Null });
+            if done {
+                t.set_snooze(None);
+            }
+            Ok(Some(t.clone()))
+        }
+        "snooze" => {
+            let i = find(state, id)?;
+            let until = resolve_when(op.get("until").unwrap_or(&Value::Null), &state.prefs, now)?;
+            let t = &mut state.tasks[i];
+            t.set_snooze(Some(until));
+            t.set("done", Value::from(false));
+            Ok(Some(t.clone()))
+        }
+        "unsnooze" => {
+            let i = find(state, id)?;
+            let t = &mut state.tasks[i];
+            t.set_snooze(None);
+            t.set("done", Value::from(false));
+            Ok(Some(t.clone()))
+        }
+        "update" => {
+            let i = find(state, id)?;
+            let t = &mut state.tasks[i];
+            if let Some(v) = given("title") {
+                let v = text(Some(v)).trim().to_string();
+                if v.is_empty() {
+                    return Err("Title cannot be empty".into());
+                }
+                t.set("title", Value::from(clip(&v, 300)));
+            }
+            if let Some(v) = given("note") {
+                t.set("note", Value::from(clip(&text(Some(v)), 200)));
+            }
+            if let Some(v) = given("urgent") {
+                t.set("urgent", Value::from(truthy(Some(v))));
+            }
+            Ok(Some(t.clone()))
+        }
+        "delete" => {
+            let i = find(state, id)?;
+            Ok(Some(state.tasks.remove(i)))
+        }
+        "reorder" => {
+            let mut rest = std::mem::take(&mut state.tasks);
+            let mut moved = vec![];
+            for id in op.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                if let Some(i) = rest.iter().position(|t| t.id() == id) {
+                    moved.push(rest.remove(i));
+                }
+            }
+            moved.append(&mut rest);
+            state.tasks = moved;
+            Ok(None)
+        }
+        "move" => {
+            let target = find(state, id)?;
+            let moving = state.tasks[target].id().to_string();
+            let (mut act, rest): (Vec<Task>, Vec<Task>) = state.tasks.iter().cloned().partition(Task::is_active);
+            let i = act.iter().position(|t| t.id() == moving).ok_or("Only open reminders can be moved")? as i64;
+            let last = act.len() as i64 - 1;
+            let to = text(op.get("to"));
+            let j = match to.trim() {
+                "top" => 0,
+                "bottom" => last,
+                "up" => i - 1,
+                "down" => i + 1,
+                n => n.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or("Unknown position")? as i64 - 1,
+            }
+            .clamp(0, last);
+            let t = act.remove(i as usize);
+            act.insert(j as usize, t.clone());
+            act.extend(rest);
+            state.tasks = act;
+            Ok(Some(t))
+        }
+        "clearDone" => {
+            state.tasks.retain(|t| !t.done());
+            Ok(None)
+        }
+        "prefs" => {
+            if let Some(p) = op.get("prefs").and_then(Value::as_object) {
+                for (k, v) in p {
+                    state.prefs.0.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(None)
+        }
+        other => Err(format!("Unknown operation {other}")),
+    }
+}
+
+/// Bring back snoozed reminders whose time has come. They go to the top of the list.
+pub fn wake_due(state: &mut State, now: i64) -> Vec<Task> {
+    let due = |t: &Task| !t.done() && t.snooze_until().is_some_and(|u| u <= now);
+    if !state.tasks.iter().any(due) {
+        return vec![];
+    }
+    let (mut woke, rest): (Vec<Task>, Vec<Task>) = std::mem::take(&mut state.tasks).into_iter().partition(due);
+    for t in &mut woke {
+        t.set_snooze(None);
+        t.set("returned", Value::from(now));
+    }
+    state.tasks = woke.iter().cloned().chain(rest).collect();
+    woke
+}
+
+/* ---------- pop-up schedule ---------- */
+// interval: 30, 60, 120 or 240 minutes, counted from startHour (so 30 = on the
+// hour and half past, 60 = on the hour) up to endHour:00, or "daily" at
+// dailyTime ("HH:MM"). Weekends are skipped unless prefs.weekends.
+
+pub fn is_nudge_time(prefs: &Prefs, d: NaiveDateTime) -> bool {
+    if !prefs.nudges() {
+        return false;
+    }
+    let day = d.weekday().num_days_from_sunday();
+    if !prefs.weekends() && (day == 0 || day == 6) {
+        return false;
+    }
+    let mins = (d.hour() * 60 + d.minute()) as i64;
+    match prefs.interval() {
+        Interval::Daily => hh_mm(prefs.daily_time(), &[':']).is_some_and(|(h, m)| mins == (h * 60 + m) as i64),
+        Interval::Minutes(iv) => {
+            let (start, end) = (prefs.start_hour() * 60, prefs.end_hour() * 60);
+            mins >= start && mins <= end && (mins - start) % iv == 0
+        }
+    }
+}
+
+fn to_minute(d: NaiveDateTime) -> NaiveDateTime {
+    d.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(d)
+}
+
+/// The pop-up time that is due now: one that passed less than `grace_min` minutes ago.
+pub fn due_nudge(prefs: &Prefs, now: NaiveDateTime, grace_min: i64) -> Option<NaiveDateTime> {
+    let d = to_minute(now);
+    (0..grace_min).map(|i| d - Duration::minutes(i)).find(|d| is_nudge_time(prefs, *d))
+}
+
+pub fn next_nudge(prefs: &Prefs, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    if !prefs.nudges() {
+        return None;
+    }
+    let d = to_minute(now);
+    (1..=60 * 24 * 9).map(|i| d + Duration::minutes(i)).find(|d| is_nudge_time(prefs, *d))
+}
+
+/* ---------- inbox ---------- */
+// Other programs (the Claude server) drop one JSON file per change here. The app
+// and Claude never write the same file, and changes queue up while the app is closed.
+
+pub fn queue_op(inbox: &Path, op: &Value) -> io::Result<()> {
+    fs::create_dir_all(inbox)?;
+    let name = format!("{}-{}", now_ms(), new_id());
+    let tmp = inbox.join(format!("{name}.tmp"));
+    fs::write(&tmp, op.to_string())?;
+    fs::rename(&tmp, inbox.join(format!("{name}.json")))
+}
+
+/// Waiting changes, oldest first. `None` marks a file that couldn't be read.
+pub fn pending_ops(inbox: &Path) -> Vec<(PathBuf, Option<Value>)> {
+    let Ok(dir) = fs::read_dir(inbox) else { return vec![] };
+    let mut files: Vec<PathBuf> = dir
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| {
+            let op = fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok());
+            (p, op)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

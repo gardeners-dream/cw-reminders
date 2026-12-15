@@ -1,75 +1,19 @@
 {
   "name": "sticky-reminders",
   "productName": "Sticky Reminders",
-  "version": "1.0.2",
-  "description": "Hourly sticky-note reminders for your desktop, which Claude can add to.",
-  "main": "src/main.js",
+  "version": "2.0.0",
+  "description": "Sticky-note reminders that pop up on a schedule, which Claude can add to.",
   "author": "Sticky Reminders",
   "license": "UNLICENSED",
   "private": true,
   "scripts": {
-    "start": "electron .",
-    "test": "node test/core.test.js && node test/mcp.test.js",
-    "dist": "electron-builder --win nsis --x64 --publish never"
-  },
-  "build": {
-    "appId": "com.stickyreminders.app",
-    "productName": "Sticky Reminders",
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "files": [
-      "src/**/*",
-      "assets/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "src/core.js",
-        "to": "mcp/core.js"
-      },
-      {
-        "from": "src/mcp-server.js",
-        "to": "mcp/mcp-server.js"
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "build/icon.ico"
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "runAfterFinish": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "Sticky Reminders",
-      "artifactName": "Sticky-Reminders-Setup-${version}.exe",
-      "deleteAppDataOnUninstall": false
-    },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "gardeners-dream",
-        "repo": "cw-reminders",
-        "releaseType": "release"
-      }
-    ]
+    "start": "tauri dev",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml && node test/ui.test.js",
+    "build": "tauri build",
+    "dist": "tauri build --bundles nsis"
   },
   "devDependencies": {
-    "electron": "^45.7.0",
-    "electron-builder": "^26.18.0"
-  },
-  "dependencies": {
-    "electron-updater": "^6.8.11"
+    "@tauri-apps/cli": "^2.13.1"
   },
   "repository": {
     "type": "git",

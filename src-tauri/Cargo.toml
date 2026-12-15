@@ -1,0 +1,40 @@
+[package]
+name = "sticky-reminders"
+version = "2.0.0"
+description = "Sticky-note reminders that pop up on a schedule, which Claude can add to."
+edition = "2021"
+publish = false
+
+[lib]
+name = "sticky_reminders"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sticky-reminders"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false }
+
+[dependencies]
+tauri = { version = "2", default-features = false, features = ["wry", "tray-icon", "common-controls-v6", "x11"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+sha2 = "0.10"
+base64 = "0.22"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+arboard = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
