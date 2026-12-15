@@ -1,0 +1,1005 @@
+//! The desktop app: one small window, a tray icon and a once-a-second timer.
+//!
+//! All data lives here (in `Inner`), not in the web page. The page only draws
+//! what it is sent, which is what lets the window be closed completely while
+//! hidden: the app then idles as a tray icon in a few megabytes and rebuilds
+//! the window when it is next needed.
+//!
+//! Locking rule: never hold the `Inner` lock while calling into a window, the
+//! tray or the web page. Those calls can re-enter our event handlers.
+
+use crate::core::{self, Paths, State, Task};
+use crate::layout::{self, Rect};
+use crate::update::{self, Manifest};
+use crate::{claude, migrate, platform};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
+
+const WINDOW: &str = "main";
+const TRAY: &str = "main";
+/// A hidden window is closed completely after this long, freeing the web view's memory.
+const UNLOAD_AFTER: Duration = Duration::from_secs(90);
+/// Events the page must not miss; they wait for it if it is still loading.
+const QUEUED: [&str; 4] = ["nudge", "focus-new", "open-settings", "ask"];
+
+#[derive(Default)]
+struct Update {
+    state: &'static str, // idle, checking, none, available, downloading, ready, error, unsupported
+    version: Option<String>,
+    percent: u8,
+    error: Option<String>,
+    manual: bool,
+    manifest: Option<Manifest>,
+    installer: Option<PathBuf>,
+}
+
+struct Inner {
+    paths: Paths,
+    state: State,
+    undo: Vec<Vec<Task>>,
+    last_nudge: Option<i64>,
+    update: Update,
+    quitting: bool,
+    // window
+    creating: bool,
+    page_ready: bool,
+    /// Show the window once its page has loaded; the bool is whether to focus it.
+    show_when_ready: Option<bool>,
+    queued: Vec<(String, Value)>,
+    hidden_since: Option<Instant>,
+    last_blur: Option<Instant>,
+    last_work_area: Option<(Rect, f64)>,
+    // moving
+    anim: u64,
+    animating: bool,
+    ignore_moves_until: Instant,
+    moved_at: Option<Instant>,
+    watching_move: bool,
+}
+
+pub struct Shared(Mutex<Inner>);
+
+fn with<R>(app: &AppHandle, f: impl FnOnce(&mut Inner) -> R) -> R {
+    let shared = app.state::<Shared>();
+    let mut inner = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut inner)
+}
+
+fn window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window(WINDOW)
+}
+
+/* ---------- storage ---------- */
+
+fn persist(app: &AppHandle) {
+    with(app, |i| {
+        if let Err(e) = core::save(&i.paths.file, &i.state) {
+            eprintln!("save failed: {e}");
+        }
+    });
+}
+
+/// Send something to the page, as `window.__sr(name, payload)`.
+fn push(app: &AppHandle, name: &str, payload: Value) {
+    let ready = with(app, |i| {
+        if !i.page_ready && QUEUED.contains(&name) {
+            i.queued.push((name.to_string(), payload.clone()));
+        }
+        i.page_ready
+    });
+    if ready {
+        if let Some(w) = window(app) {
+            let _ = w.eval(format!("window.__sr&&window.__sr({},{})", json!(name), payload));
+        }
+    }
+}
+
+fn broadcast(app: &AppHandle) {
+    let state = with(app, |i| i.state.to_value());
+    push(app, "state", state);
+    refresh_tray(app);
+}
+
+/* ---------- window sizes on the primary display ---------- */
+
+fn work_area(app: &AppHandle) -> Option<(Rect, f64)> {
+    let m = app.primary_monitor().ok().flatten()?;
+    let wa = m.work_area();
+    Some((Rect { x: wa.position.x, y: wa.position.y, w: wa.size.width as i32, h: wa.size.height as i32 }, m.scale_factor()))
+}
+
+fn bounds_for(app: &AppHandle, mode: &str) -> Option<Rect> {
+    work_area(app).map(|(wa, scale)| layout::bounds_for(mode, wa, scale))
+}
+
+fn place(app: &AppHandle, w: &WebviewWindow, r: Rect) {
+    with(app, |i| {
+        i.anim += 1;
+        i.animating = false;
+        i.ignore_moves_until = Instant::now() + Duration::from_millis(400);
+    });
+    platform::set_bounds(w, r);
+}
+
+fn animate_to(app: &AppHandle, w: &WebviewWindow, to: Rect) {
+    let Some(from) = platform::bounds(w) else { return place(app, w, to) };
+    let run = with(app, |i| {
+        i.anim += 1;
+        i.animating = true;
+        i.anim
+    });
+    let (app, w) = (app.clone(), w.clone());
+    thread::spawn(move || {
+        let (t0, ms) = (Instant::now(), 180.0);
+        loop {
+            let t = (t0.elapsed().as_secs_f64() * 1000.0 / ms).min(1.0);
+            if with(&app, |i| i.anim != run) {
+                return; // a newer move took over
+            }
+            platform::set_bounds(&w, layout::lerp(from, to, t));
+            if t >= 1.0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        thread::sleep(Duration::from_millis(60));
+        with(&app, |i| {
+            if i.anim == run {
+                i.animating = false;
+                i.ignore_moves_until = Instant::now() + Duration::from_millis(200);
+            }
+        });
+    });
+}
+
+fn set_mode(app: &AppHandle, mode: &str, animate: bool) {
+    let mode = layout::valid_mode(mode);
+    with(app, |i| i.state.prefs.0.insert("mode".into(), json!(mode)));
+    persist(app);
+    if let Some(w) = window(app) {
+        if w.is_maximized().unwrap_or(false) {
+            let _ = w.unmaximize();
+        }
+        if let Some(b) = bounds_for(app, mode) {
+            if animate && w.is_visible().unwrap_or(false) {
+                animate_to(app, &w, b);
+            } else {
+                place(app, &w, b);
+            }
+        }
+    }
+    push(app, "mode", json!(mode));
+    refresh_tray(app);
+}
+
+fn current_mode(app: &AppHandle) -> String {
+    with(app, |i| layout::valid_mode(i.state.prefs.mode()).to_string())
+}
+
+/// After the user drags the window, snap to the nearest preset on the main screen.
+fn snap_after_drag(app: &AppHandle) {
+    let (snap, mode) = with(app, |i| (i.state.prefs.snap(), i.state.prefs.mode().to_string()));
+    let Some(w) = window(app) else { return };
+    if !snap || w.is_maximized().unwrap_or(false) || w.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if let (Some(b), Some((wa, scale))) = (platform::bounds(&w), work_area(app)) {
+        set_mode(app, layout::snap_mode(b, wa, scale, &mode), true);
+    }
+}
+
+/// The window moved. If that was the user dragging it, wait for them to let go, then snap.
+fn on_moved(app: &AppHandle) {
+    // On Windows only a move with a mouse button held is a drag; restoring or
+    // keyboard-snapping the window also "moves" it and must not trigger a snap.
+    if platform::mouse_buttons_up() == Some(true) {
+        return;
+    }
+    let start = with(app, |i| {
+        if i.animating || Instant::now() < i.ignore_moves_until {
+            return false;
+        }
+        i.moved_at = Some(Instant::now());
+        !std::mem::replace(&mut i.watching_move, true)
+    });
+    if !start {
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(40));
+        let Some(still_for) = with(&app, |i| i.moved_at.map(|t| t.elapsed())) else {
+            with(&app, |i| i.watching_move = false);
+            return; // cancelled
+        };
+        let finished = match platform::mouse_buttons_up() {
+            Some(up) => up && still_for > Duration::from_millis(80),
+            None => still_for > Duration::from_millis(400),
+        };
+        if finished {
+            with(&app, |i| {
+                i.watching_move = false;
+                i.moved_at = None;
+            });
+            return snap_after_drag(&app);
+        }
+    });
+}
+
+/* ---------- the window itself ---------- */
+
+fn create_window(app: &AppHandle) {
+    let (mode, on_top) = with(app, |i| (i.state.prefs.mode().to_string(), i.state.prefs.on_top()));
+    let built = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
+        .title("Sticky Reminders")
+        .visible(false)
+        .decorations(false)
+        .resizable(true)
+        .maximizable(true)
+        .min_inner_size(320.0, 220.0)
+        .inner_size(607.0, 329.0)
+        .always_on_top(on_top)
+        // Only the app's own page may load here.
+        .on_navigation(|url| matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost"))
+        .build();
+    let w = match built {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("could not create the window: {e}");
+            return with(app, |i| i.creating = false);
+        }
+    };
+    let dark = matches!(w.theme(), Ok(tauri::Theme::Dark));
+    let _ = w.set_background_color(Some(if dark { tauri::window::Color(0x1d, 0x1d, 0x20, 255) } else { tauri::window::Color(0xfb, 0xfb, 0xf9, 255) }));
+    if let Some(b) = bounds_for(app, &mode) {
+        place(app, &w, b);
+    }
+    with(app, |i| {
+        i.creating = false;
+        i.last_work_area = None;
+    });
+}
+
+/// Bring the window to the user. Creates it first if it has been unloaded.
+fn show(app: &AppHandle, focus: bool, mode: Option<&str>) {
+    if let Some(m) = mode {
+        set_mode(app, m, false);
+    }
+    let w = window(app);
+    let create = with(app, |i| {
+        if w.is_some() && i.page_ready {
+            return None;
+        }
+        i.show_when_ready = Some(focus || i.show_when_ready == Some(true));
+        Some(w.is_none() && !std::mem::replace(&mut i.creating, true))
+    });
+    match (create, w) {
+        (None, Some(w)) => present(app, &w, focus),
+        (Some(true), _) => {
+            // Never build a window from inside an event handler (it can deadlock on Windows).
+            let app = app.clone();
+            thread::spawn(move || create_window(&app));
+        }
+        _ => {} // already loading; it shows itself when ready
+    }
+}
+
+fn present(app: &AppHandle, w: &WebviewWindow, focus: bool) {
+    if w.is_minimized().unwrap_or(false) {
+        let _ = w.unminimize();
+    }
+    if focus {
+        let _ = w.show();
+        let _ = w.set_focus();
+    } else {
+        platform::show_inactive(w);
+    }
+    with(app, |i| i.hidden_since = None);
+    // Briefly sit above everything so a pop-up is actually seen.
+    let _ = w.set_always_on_top(true);
+    let (app, w2) = (app.clone(), w.clone());
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1500));
+        let _ = w2.set_always_on_top(with(&app, |i| i.state.prefs.on_top()));
+    });
+    if !w.is_focused().unwrap_or(false) {
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+}
+
+fn hide(app: &AppHandle) {
+    if let Some(w) = window(app) {
+        let _ = w.hide();
+    }
+    with(app, |i| i.hidden_since = Some(Instant::now()));
+}
+
+fn is_showing(app: &AppHandle) -> bool {
+    window(app).is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+}
+
+/// Close the hidden window for real once it has been out of sight for a while.
+fn unload_if_idle(app: &AppHandle) {
+    let due = with(app, |i| {
+        i.page_ready
+            && !i.state.prefs.on("keepLoaded")
+            && i.update.state != "downloading"
+            && i.show_when_ready.is_none()
+            && i.hidden_since.is_some_and(|t| t.elapsed() > UNLOAD_AFTER)
+    });
+    if !due {
+        return;
+    }
+    if let Some(w) = window(app).filter(|w| !w.is_visible().unwrap_or(true)) {
+        with(app, |i| {
+            i.page_ready = false;
+            i.hidden_since = None;
+        });
+        let _ = w.destroy();
+    }
+}
+
+fn on_window_event(w: &tauri::Window, event: &WindowEvent) {
+    let app = w.app_handle();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if !with(app, |i| i.quitting) {
+                api.prevent_close();
+                hide(app);
+            }
+        }
+        WindowEvent::Moved(_) => on_moved(app),
+        WindowEvent::Resized(_) => {
+            // Dragging to the top of the screen (or double-clicking the title) maximises:
+            // treat it as full screen / back.
+            if w.is_maximized().unwrap_or(false) && !with(app, |i| i.animating) {
+                with(app, |i| i.moved_at = None);
+                let _ = w.unmaximize();
+                toggle_full(app.clone());
+            }
+        }
+        WindowEvent::Focused(false) => with(app, |i| i.last_blur = Some(Instant::now())),
+        WindowEvent::ScaleFactorChanged { .. } => with(app, |i| i.last_work_area = None),
+        WindowEvent::Destroyed => with(app, |i| {
+            i.page_ready = false;
+            i.hidden_since = None;
+        }),
+        _ => {}
+    }
+}
+
+/// If the screen changed (resolution, scaling, taskbar), put the window back in its place.
+fn follow_display(app: &AppHandle) {
+    let Some(now) = work_area(app) else { return };
+    let changed = with(app, |i| i.last_work_area.replace(now).is_some_and(|old| old != now));
+    if changed {
+        let mode = current_mode(app);
+        set_mode(app, &mode, false);
+    }
+}
+
+/* ---------- changes ---------- */
+
+fn act(app: &AppHandle, op: &Value, user: bool) -> Value {
+    let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+    let result = with(app, |i| {
+        if kind == "undo" {
+            let prev = i.undo.pop().ok_or("Nothing to undo")?;
+            i.state.tasks = prev;
+            return Ok(());
+        }
+        let before = i.state.tasks.clone();
+        core::apply_op(&mut i.state, op, core::now_ms())?;
+        if user && kind != "prefs" {
+            i.undo.push(before);
+            if i.undo.len() > 30 {
+                i.undo.remove(0);
+            }
+        }
+        Ok::<(), String>(())
+    });
+    if let Err(e) = result {
+        return json!({ "ok": false, "error": e });
+    }
+    if kind == "prefs" {
+        apply_prefs(app, op.get("prefs").unwrap_or(&Value::Null));
+    }
+    persist(app);
+    broadcast(app);
+    json!({ "ok": true })
+}
+
+fn apply_prefs(app: &AppHandle, changed: &Value) {
+    if let Some(w) = window(app) {
+        let _ = w.set_always_on_top(with(app, |i| i.state.prefs.on_top()));
+    }
+    if let Some(on) = changed.get("autostart") {
+        set_autostart(app, core::truthy(Some(on)));
+    }
+    // Changing the schedule shouldn't fire a pop-up for a time that has just passed.
+    if ["interval", "dailyTime", "startHour", "endHour"].iter().any(|k| changed.get(k).is_some()) {
+        mark_nudged(app);
+    }
+}
+
+/// Pick up changes that Claude (or anything else) dropped in the inbox folder.
+fn drain_inbox(app: &AppHandle) {
+    let inbox = with(app, |i| i.paths.inbox.clone());
+    let items = core::pending_ops(&inbox);
+    if items.is_empty() {
+        return;
+    }
+    let now = core::now_ms();
+    let (changed, added) = with(app, |i| {
+        let (mut changed, mut added) = (false, vec![]);
+        for (_, op) in &items {
+            let Some(op) = op else { continue };
+            match core::apply_op(&mut i.state, op, now) {
+                Ok(t) => {
+                    changed = true;
+                    if let Some(t) = t.filter(|t| op["op"] == "add" && t.snooze_until().is_none()) {
+                        added.push(t.title().to_string());
+                    }
+                }
+                Err(e) => eprintln!("inbox op skipped: {e}"),
+            }
+        }
+        (changed, added)
+    });
+    if changed {
+        persist(app);
+    }
+    // Only now that the changes are saved do the inbox files go.
+    for (file, _) in &items {
+        let _ = std::fs::remove_file(file);
+    }
+    if !changed {
+        return;
+    }
+    broadcast(app);
+    if !added.is_empty() {
+        show(app, false, None);
+        let text = if added.len() == 1 { format!("Claude added: {}", added[0]) } else { format!("Claude added {} reminders", added.len()) };
+        push(app, "nudge", json!({ "kind": "claude", "text": text }));
+    }
+}
+
+/* ---------- scheduled pop-ups and snoozes ---------- */
+
+fn tick(app: &AppHandle) {
+    let now = core::now_ms();
+    let (woke, mode) = with(app, |i| (core::wake_due(&mut i.state, now), i.state.prefs.mode().to_string()));
+    if !woke.is_empty() {
+        persist(app);
+        broadcast(app);
+        show(app, true, if ["centre", "full", "tall"].contains(&mode.as_str()) { None } else { Some("corner") });
+        let text = if woke.len() == 1 { format!("Back from snooze: {}", woke[0].title()) } else { format!("{} reminders are back from snooze", woke.len()) };
+        push(app, "nudge", json!({ "kind": "snooze", "sound": true, "text": text }));
+    }
+    let due = with(app, |i| {
+        let d = core::due_nudge(&i.state.prefs, core::local(now), 10)?;
+        let key = core::to_ms(d);
+        (i.last_nudge != Some(key)).then(|| {
+            i.last_nudge = Some(key);
+            (d, i.state.active_count())
+        })
+    });
+    if let Some((time, open)) = due {
+        show(app, true, if is_showing(app) { None } else { Some("corner") });
+        let rest = match open {
+            0 => "Nothing left. Enjoy the break.".to_string(),
+            1 => "1 reminder still open.".to_string(),
+            n => format!("{n} reminders still open."),
+        };
+        push(app, "nudge", json!({ "kind": "hour", "sound": true, "text": format!("It's {}. {rest}", time.format("%H:%M")) }));
+    }
+}
+
+/// Treat any pop-up time that has just passed as already shown.
+fn mark_nudged(app: &AppHandle) {
+    with(app, |i| i.last_nudge = core::due_nudge(&i.state.prefs, core::local(core::now_ms()), 10).map(core::to_ms));
+}
+
+/* ---------- start with Windows ---------- */
+
+/// Only an installed copy registers itself; a development build never does.
+const INSTALLED: bool = cfg!(all(windows, not(debug_assertions)));
+
+fn set_autostart(app: &AppHandle, on: bool) {
+    if INSTALLED {
+        let auto = app.autolaunch();
+        let _ = if on { auto.enable() } else { auto.disable() };
+    }
+}
+
+fn autostart_on(app: &AppHandle) -> bool {
+    if INSTALLED {
+        app.autolaunch().is_enabled().unwrap_or(false)
+    } else {
+        with(app, |i| i.state.prefs.autostart())
+    }
+}
+
+/* ---------- connect Claude ---------- */
+
+fn exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sticky-reminders"))
+}
+
+fn ask_connect_claude(app: &AppHandle) {
+    show(app, true, None);
+    push(app, "ask", json!({
+        "text": "Let Claude add and manage your reminders? This adds \"sticky-reminders\" to Claude Desktop's settings (a backup is kept).",
+        "label": "Connect", "action": "connect_claude"
+    }));
+}
+
+fn copy_claude_code_command(app: &AppHandle) {
+    let mut cmd = claude::claude_code_command(&exe());
+    if claude::claude_code_is_stale(&core::home_dir(), &exe()) {
+        // Already registered by an older version: replace that entry.
+        cmd = format!("claude mcp remove {} --scope user\r\n{cmd}", claude::SERVER_NAME);
+    }
+    if !platform::copy_text(&cmd) {
+        show(app, true, None);
+        push(app, "nudge", json!({ "kind": "claude", "text": "Couldn't copy to the clipboard." }));
+    }
+}
+
+/* ---------- updates (from GitHub Releases) ---------- */
+
+/// Where to look, or `None` if this copy can't update itself (development and
+/// non-Windows builds, unless a test points them at a server).
+fn update_base() -> Option<String> {
+    if INSTALLED {
+        return Some(update::RELEASES.to_string());
+    }
+    std::env::var("STICKY_UPDATE_BASE").ok().filter(|v| !v.is_empty())
+}
+
+fn update_json(app: &AppHandle) -> Value {
+    let current = app.package_info().version.to_string();
+    with(app, |i| {
+        let u = &i.update;
+        json!({ "state": if u.state.is_empty() { "idle" } else { u.state }, "version": u.version, "percent": u.percent, "error": u.error,
+                "manual": u.manual, "current": current, "supported": update_base().is_some() })
+    })
+}
+
+fn set_update(app: &AppHandle, f: impl FnOnce(&mut Update)) {
+    with(app, |i| f(&mut i.update));
+    push(app, "update", update_json(app));
+    refresh_tray(app);
+}
+
+fn check_updates(app: &AppHandle, manual: bool) {
+    let Some(base) = update_base() else {
+        if manual {
+            show(app, true, None);
+            set_update(app, |u| (u.state, u.manual) = ("unsupported", true));
+        }
+        return;
+    };
+    if manual {
+        show(app, true, None);
+    }
+    if with(app, |i| ["checking", "downloading", "ready"].contains(&i.update.state)) {
+        return set_update(app, |u| u.manual = manual);
+    }
+    set_update(app, |u| (u.state, u.manual) = ("checking", manual));
+    let app = app.clone();
+    thread::spawn(move || {
+        let current = app.package_info().version.to_string();
+        match update::fetch_manifest(&base) {
+            Ok(m) if update::is_newer(&m.version, &current) => set_update(&app, |u| {
+                (u.state, u.version) = ("available", Some(m.version.clone()));
+                u.manifest = Some(m);
+            }),
+            Ok(_) => set_update(&app, |u| u.state = "none"),
+            Err(e) => set_update(&app, |u| (u.state, u.error) = ("error", Some(e))),
+        }
+    });
+}
+
+fn download_update(app: &AppHandle) {
+    let (Some(base), Some(m)) = (update_base(), with(app, |i| i.update.manifest.clone().filter(|_| i.update.state == "available"))) else { return };
+    set_update(app, |u| (u.state, u.percent) = ("downloading", 0));
+    let app = app.clone();
+    thread::spawn(move || {
+        let progress = |p| set_update(&app, |u| u.percent = p);
+        match update::download(&base, &m, &update::download_dir(), progress) {
+            Ok(file) => set_update(&app, |u| (u.state, u.installer) = ("ready", Some(file))),
+            Err(e) => set_update(&app, |u| (u.state, u.error, u.manual) = ("error", Some(e), true)),
+        }
+    });
+}
+
+/// Run the downloaded installer and get out of its way.
+fn install_update(app: &AppHandle, relaunch: bool) {
+    let Some(file) = with(app, |i| i.update.installer.clone().filter(|_| i.update.state == "ready")) else { return };
+    if !cfg!(windows) {
+        return; // nothing to run on other systems; tests stop at "ready"
+    }
+    match update::run_installer(&file, relaunch) {
+        Ok(()) => quit(app, false),
+        Err(e) => set_update(app, |u| (u.state, u.error, u.manual) = ("error", Some(format!("couldn't start the installer: {e}")), true)),
+    }
+}
+
+fn quit(app: &AppHandle, install_pending: bool) {
+    if install_pending && cfg!(windows) {
+        // An update that was downloaded but not yet installed goes in as the app closes.
+        if let Some(file) = with(app, |i| i.update.installer.clone().filter(|_| i.update.state == "ready")) {
+            let _ = update::run_installer(&file, false);
+        }
+    }
+    with(app, |i| i.quitting = true);
+    persist(app);
+    app.exit(0);
+}
+
+/* ---------- tray ---------- */
+
+fn tray_icon(scale: f64) -> tauri::image::Image<'static> {
+    // The same artwork at the sizes Windows asks for at 100%, 150%, 200% and 300% scaling.
+    const ICONS: [(u32, &[u8]); 4] = [
+        (16, include_bytes!("../icons/tray-16.rgba")),
+        (24, include_bytes!("../icons/tray-24.rgba")),
+        (32, include_bytes!("../icons/tray-32.rgba")),
+        (48, include_bytes!("../icons/tray-48.rgba")),
+    ];
+    let want = (16.0 * scale).round() as u32;
+    let (size, rgba) = ICONS.iter().find(|(s, _)| *s >= want).unwrap_or(&ICONS[3]);
+    tauri::image::Image::new(rgba, *size, *size)
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let (mode, nudges, interval, daily, update_label, downloading) = with(app, |i| {
+        let (p, u) = (&i.state.prefs, &i.update);
+        let label = match u.state {
+            "ready" => format!("Restart to install {}", u.version.as_deref().unwrap_or("")),
+            "downloading" => format!("Downloading update… {}%", u.percent),
+            _ => "Check for updates…".to_string(),
+        };
+        (p.mode().to_string(), p.nudges(), p.interval(), p.daily_time().to_string(), label, u.state == "downloading")
+    });
+    let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
+    let check = |id: String, label: &str, on: bool| CheckMenuItem::with_id(app, id, label, true, on, None::<&str>);
+    let sep = || PredefinedMenuItem::separator(app);
+
+    let sizes = [("Corner", "corner"), ("Tall", "tall"), ("Centre", "centre"), ("Full screen", "full")];
+    let window_menu = Submenu::with_id(app, "window", "Window", true)?;
+    for (label, m) in sizes {
+        window_menu.append(&check(format!("mode:{m}"), label, mode == m)?)?;
+    }
+    let popup = Submenu::with_id(app, "popup", "Pop up", true)?;
+    popup.append(&check("nudges".into(), "On", nudges)?)?;
+    popup.append(&sep()?)?;
+    let daily_label = format!("Once a day at {daily}");
+    let every = [(core::Interval::Minutes(30), "30", "Every 30 minutes"), (core::Interval::Minutes(60), "60", "Every hour"),
+        (core::Interval::Minutes(120), "120", "Every 2 hours"), (core::Interval::Minutes(240), "240", "Every 4 hours"),
+        (core::Interval::Daily, "daily", daily_label.as_str())];
+    for (iv, id, label) in every {
+        popup.append(&check(format!("every:{id}"), label, interval == iv)?)?;
+    }
+    let version = MenuItem::with_id(app, "version", format!("Version {}", app.package_info().version), false, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", update_label, !downloading, None::<&str>)?;
+    Menu::with_items(app, &[
+        &item("show", "Show reminders")?,
+        &item("new", "New reminder\tCtrl+Alt+R")?,
+        &sep()?,
+        &window_menu,
+        &popup,
+        &item("settings", "Settings…")?,
+        &sep()?,
+        &item("claude", "Connect to Claude Desktop…")?,
+        &item("claude-code", "Copy Claude Code command")?,
+        &item("folder", "Open data folder")?,
+        &sep()?,
+        &update,
+        &version,
+        &sep()?,
+        &item("quit", "Quit")?,
+    ])
+}
+
+fn refresh_tray(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY) else { return };
+    let open = with(app, |i| i.state.active_count());
+    let _ = tray.set_tooltip(Some(format!("Sticky Reminders · {open} to do")));
+    if let Ok(menu) = build_menu(app) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+    let pref = |prefs: Value| {
+        act(app, &json!({ "op": "prefs", "prefs": prefs }), false);
+    };
+    match id {
+        "show" => show(app, true, None),
+        "new" => {
+            show(app, true, None);
+            push(app, "focus-new", Value::Null);
+        }
+        "nudges" => pref(json!({ "nudges": !with(app, |i| i.state.prefs.nudges()) })),
+        "settings" => {
+            show(app, true, None);
+            push(app, "open-settings", Value::Null);
+        }
+        "claude" => ask_connect_claude(app),
+        "claude-code" => copy_claude_code_command(app),
+        "folder" => platform::open_folder(&with(app, |i| i.paths.dir.clone())),
+        "update" => {
+            if with(app, |i| i.update.state == "ready") {
+                install_update(app, true)
+            } else {
+                check_updates(app, true)
+            }
+        }
+        "quit" => quit(app, true),
+        _ => {
+            if let Some(m) = id.strip_prefix("mode:") {
+                show(app, true, None);
+                set_mode(app, m, true);
+            } else if let Some(iv) = id.strip_prefix("every:") {
+                pref(json!({ "interval": iv.parse::<i64>().map_or(json!("daily"), Value::from), "nudges": true }));
+            }
+        }
+    }
+    // Windows flips a ticked item by itself when clicked; redraw from the real settings.
+    refresh_tray(app);
+}
+
+fn create_tray(app: &AppHandle) {
+    let scale = work_area(app).map_or(1.0, |(_, s)| s);
+    let tray = TrayIconBuilder::with_id(TRAY)
+        .icon(tray_icon(scale))
+        .tooltip("Sticky Reminders")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                let app = tray.app_handle();
+                // Clicking the tray takes focus away first, so "was just in front" counts as in front.
+                let in_front = window(app).is_some_and(|w| w.is_focused().unwrap_or(false))
+                    || with(app, |i| i.last_blur.is_some_and(|t| t.elapsed() < Duration::from_millis(400)));
+                if is_showing(app) && in_front {
+                    hide(app)
+                } else {
+                    show(app, true, None)
+                }
+            }
+        })
+        .build(app);
+    match tray {
+        Ok(_) => refresh_tray(app),
+        Err(e) => eprintln!("no tray icon: {e}"),
+    }
+}
+
+/* ---------- what the page can ask for ---------- */
+
+#[tauri::command]
+fn init(app: AppHandle) -> Value {
+    let (state, next) = with(&app, |i| (i.state.to_value(), core::next_nudge(&i.state.prefs, core::local(core::now_ms())).map(core::to_ms)));
+    json!({ "state": state, "mode": current_mode(&app), "update": update_json(&app), "next": next })
+}
+
+/// The page has drawn itself: show the window if someone is waiting for it, and deliver what queued up.
+#[tauri::command]
+fn ready(app: AppHandle) {
+    let (show_now, queued) = with(&app, |i| {
+        i.page_ready = true;
+        i.hidden_since = Some(Instant::now());
+        (i.show_when_ready.take(), std::mem::take(&mut i.queued))
+    });
+    if let (Some(focus), Some(w)) = (show_now, window(&app)) {
+        present(&app, &w, focus);
+    }
+    for (name, payload) in queued {
+        push(&app, &name, payload);
+    }
+}
+
+#[tauri::command(rename = "act")]
+fn act_command(app: AppHandle, op: Value) -> Value {
+    act(&app, &op, true)
+}
+
+#[tauri::command(rename = "set_mode")]
+fn set_mode_command(app: AppHandle, mode: String) {
+    set_mode(&app, &mode, true)
+}
+
+#[tauri::command(rename = "hide")]
+fn hide_command(app: AppHandle) {
+    hide(&app)
+}
+
+#[tauri::command]
+fn next_nudge(app: AppHandle) -> Option<i64> {
+    with(&app, |i| core::next_nudge(&i.state.prefs, core::local(core::now_ms())).map(core::to_ms))
+}
+
+#[tauri::command]
+fn autostart(app: AppHandle) -> bool {
+    autostart_on(&app)
+}
+
+#[tauri::command]
+fn update_check(app: AppHandle) {
+    check_updates(&app, true)
+}
+
+#[tauri::command]
+fn update_download(app: AppHandle) {
+    download_update(&app)
+}
+
+#[tauri::command]
+fn update_install(app: AppHandle) {
+    install_update(&app, true)
+}
+
+/// The title area was pressed: let the system drag the window.
+#[tauri::command]
+fn start_drag(app: AppHandle) {
+    if let Some(w) = window(&app) {
+        with(&app, |i| i.ignore_moves_until = Instant::now());
+        let _ = w.start_dragging();
+    }
+}
+
+/// Double-click on the title: full screen and back.
+#[tauri::command]
+fn toggle_full(app: AppHandle) {
+    let next = if current_mode(&app) == "full" { "corner" } else { "full" };
+    set_mode(&app, next, true);
+}
+
+#[tauri::command]
+fn open_releases() {
+    platform::open_url(&format!("{}/latest", update::RELEASES));
+}
+
+#[tauri::command]
+fn connect_claude(app: AppHandle) {
+    let (done, failed) = claude::connect(&claude::config_dirs(), &exe());
+    let text = if !done.is_empty() {
+        "Connected. Restart Claude Desktop, then try: \"remind me to call the bank at 3pm\".".to_string()
+    } else {
+        format!("Couldn't update Claude Desktop's settings. {}", failed.join("; "))
+    };
+    push(&app, "nudge", json!({ "kind": "claude", "text": text }));
+}
+
+/* ---------- start ---------- */
+
+fn first_run(state: &mut State) {
+    if !state.tasks.is_empty() || state.prefs.on("welcomed") {
+        return;
+    }
+    state.prefs.0.insert("welcomed".into(), json!(true));
+    let now = core::now_ms();
+    for title in ["Drag notes by the ☰ handle to reprioritise", "Right-click a note to edit, mark urgent or delete", "Snooze with the clock: 1 hour, tomorrow or next week"] {
+        let _ = core::apply_op(state, &json!({ "op": "add", "task": { "title": title, "note": "Tip" } }), now);
+    }
+}
+
+fn setup(app: &AppHandle, hidden: bool) {
+    let paths = core::paths(core::data_dir());
+    let _ = std::fs::create_dir_all(&paths.inbox);
+    migrate::keep_v1_copy(&paths.file);
+    let mut state = core::load(&paths.file);
+    first_run(&mut state);
+    core::wake_due(&mut state, core::now_ms());
+    let autostart = state.prefs.autostart();
+    let now = Instant::now();
+    app.manage(Shared(Mutex::new(Inner {
+        paths,
+        state,
+        undo: vec![],
+        last_nudge: None,
+        update: Update::default(),
+        quitting: false,
+        creating: false,
+        page_ready: false,
+        show_when_ready: None,
+        queued: vec![],
+        hidden_since: None,
+        last_blur: None,
+        last_work_area: None,
+        anim: 0,
+        animating: false,
+        ignore_moves_until: now,
+        moved_at: None,
+        watching_move: false,
+    })));
+    persist(app);
+    mark_nudged(app);
+    if !hidden {
+        with(app, |i| (i.creating, i.show_when_ready) = (true, Some(true)));
+        create_window(app);
+    }
+    create_tray(app);
+    let _ = app.global_shortcut().on_shortcut("ctrl+alt+r", |app, _, e| {
+        if e.state == ShortcutState::Pressed {
+            show(app, true, None);
+            push(app, "focus-new", Value::Null);
+        }
+    });
+    drain_inbox(app);
+
+    // Everything that isn't needed to put the window on screen happens off to the side.
+    let app = app.clone();
+    thread::spawn(move || {
+        if autostart {
+            // Re-registered on every start so it always points at this copy of the exe.
+            set_autostart(&app, true);
+        }
+        if INSTALLED {
+            // Keep an existing Claude Desktop connection working across the move from 1.x.
+            claude::repair(&claude::config_dirs(), &exe());
+            if claude::claude_code_is_stale(&core::home_dir(), &exe()) {
+                push(&app, "nudge", json!({ "kind": "claude", "text": "Claude Code still points at the old version. Use the tray menu's “Copy Claude Code command” and run it once." }));
+            }
+            let _ = std::fs::remove_dir_all(update::download_dir());
+        }
+        let (started, mut last_check, mut n) = (Instant::now(), None::<Instant>, 0u64);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            n += 1;
+            drain_inbox(&app);
+            if n % 5 == 0 {
+                tick(&app);
+                follow_display(&app);
+                unload_if_idle(&app);
+            }
+            // A quiet check shortly after start, then once a day.
+            let due = last_check.map_or(started.elapsed() > Duration::from_secs(60), |t| t.elapsed() > Duration::from_secs(24 * 3600));
+            if due {
+                last_check = Some(Instant::now());
+                check_updates(&app, false);
+                if INSTALLED {
+                    migrate::clean_up_version_1(&with(&app, |i| i.paths.dir.clone()));
+                }
+            }
+        }
+    });
+}
+
+pub fn run() {
+    let hidden = std::env::args().any(|a| a == "--hidden");
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, true, None)))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--login"])))
+        .invoke_handler(tauri::generate_handler![
+            init, ready, act_command, set_mode_command, hide_command, next_nudge, autostart, update_check, update_download,
+            update_install, start_drag, toggle_full, open_releases, connect_claude
+        ])
+        .on_window_event(on_window_event)
+        .setup(move |app| {
+            setup(app.handle(), hidden);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("could not start Sticky Reminders");
+    app.run(|app, event| {
+        // Closing (or unloading) the window doesn't end the app; only Quit does.
+        if let RunEvent::ExitRequested { api, code: None, .. } = event {
+            if !with(app, |i| i.quitting) {
+                api.prevent_exit();
+            }
+        }
+    });
+}

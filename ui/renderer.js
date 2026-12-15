@@ -1,6 +1,25 @@
 'use strict';
 {
-const api = window.api;
+/* The app behind the page: `call` asks it for something, `on` hears from it. */
+const call = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+const handlers = {};
+window.__sr = (name, data) => handlers[name]?.(data);
+const api = {
+  init: () => call('init'),
+  ready: () => call('ready'),
+  act: op => call('act', { op }),
+  setMode: mode => call('set_mode', { mode }),
+  hide: () => call('hide'),
+  nextNudge: () => call('next_nudge'),
+  autostart: () => call('autostart'),
+  checkUpdates: () => call('update_check'),
+  downloadUpdate: () => call('update_download'),
+  installUpdate: () => call('update_install'),
+  startDrag: () => call('start_drag'),
+  toggleFull: () => call('toggle_full'),
+  openReleases: () => call('open_releases'),
+  on: (name, fn) => { handlers[name] = fn; }
+};
 const $ = id => document.getElementById(id);
 const body = $('body'), win = $('win');
 let state = { tasks: [], prefs: {} }, mode = 'corner', sel = null, menu = null, editing = null, dragging = false;
@@ -80,7 +99,6 @@ $('bannerAct').onclick = () => { const f = bannerFn; hideBanner(); if (f) f(); }
 $('banner').addEventListener('click', e => { if (e.target.id !== 'bannerAct') hideBanner(); });
 
 /* updates */
-const RELEASES = 'https://github.com/gardeners-dream/cw-reminders/releases/latest';
 let upd = { state: 'idle' };
 function showUpdate(u) {
   upd = u;
@@ -91,7 +109,7 @@ function showUpdate(u) {
   else if (u.state === 'downloading') banner(`Downloading update… ${u.percent || 0}%`, null, true);
   else if (u.state === 'ready') banner(`Version ${u.version} is ready.`, { label: 'Restart now', fn: () => api.installUpdate() }, true);
   else if (u.state === 'error' && m) banner(`Couldn't check for updates: ${u.error || 'no connection'}`);
-  else if (u.state === 'unsupported' && m) banner('This copy can\'t update itself. Install the latest Setup.exe once, then updates work from here.', { label: 'Download', fn: () => window.open(RELEASES) }, true);
+  else if (u.state === 'unsupported' && m) banner('This copy can\'t update itself. Install the latest Setup.exe once, then updates work from here.', { label: 'Download', fn: () => api.openReleases() }, true);
 }
 function moreMenu(anchor) {
   const r = anchor.getBoundingClientRect();
@@ -105,12 +123,12 @@ function moreMenu(anchor) {
 }
 $('bMore').onclick = e => { e.stopPropagation(); moreMenu(e.currentTarget); };
 api.on('update', showUpdate);
-api.updateState().then(u => { upd = u; if (['available', 'ready'].includes(u.state)) showUpdate(u); });
 
 /* chime */
 function chime() {
   try {
     const ac = new AudioContext(), t = ac.currentTime;
+    ac.resume?.();
     [[880, 0], [1318.5, .16]].forEach(([f, d]) => {
       const o = ac.createOscillator(), g = ac.createGain();
       o.type = 'sine'; o.frequency.value = f; g.gain.setValueAtTime(0, t + d);
@@ -240,6 +258,19 @@ $('bAdd').onclick = focusNew;
 $('bHide').onclick = () => api.hide();
 $('tb').addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) api.setMode(b.dataset.m); });
 
+/* the title area moves the window; double-click it for full screen and back */
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0 || !e.target.closest('.hd,.sh-hd') || e.target.closest('button,input,select,.tb')) return;
+  e.preventDefault();
+  if (e.detail === 2) api.toggleFull(); else if (e.detail === 1) api.startDrag();
+});
+/* this is an app, not a web page: no browser menu, reload, print, find or zoom */
+document.addEventListener('contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); });
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (['f3', 'f5', 'f7', 'f12'].includes(k) || (e.ctrlKey && ['r', 'p', 'f', 'g', 'j', 'u', 's', 'o', '+', '-', '=', '0'].includes(k))) e.preventDefault();
+}, true);
+
 /* keyboard */
 document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase(), inInput = e.target.tagName === 'INPUT';
@@ -303,7 +334,15 @@ api.on('state', s => { state = s; if (!dragging && !editing) render(); if (!$('s
 api.on('mode', m => { mode = m; render(); });
 api.on('focus-new', focusNew);
 api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime(); });
+api.on('ask', q => banner(q.text, { label: q.label, fn: () => call(q.action) }, true));
 setInterval(() => { if (!dragging && !editing && !menu) render(); }, 60000); // keep "next nudge" fresh
 
-Promise.all([api.state(), api.getMode()]).then(([s, m]) => { state = s; mode = m; render(); });
+api.init().then(i => {
+  state = i.state; mode = i.mode; upd = i.update; nextAt = i.next;
+  render();
+  if (['available', 'ready'].includes(upd.state)) showUpdate(upd);
+  // Drawn (and the title font is in): tell the app, which shows the window and sends anything
+  // that was waiting. Not requestAnimationFrame: a window that isn't shown yet never gets a frame.
+  Promise.race([document.fonts.load('700 30px Caveat'), new Promise(r => setTimeout(r, 250))]).finally(() => api.ready());
+});
 }
