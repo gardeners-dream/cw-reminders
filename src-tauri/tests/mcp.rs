@@ -114,7 +114,8 @@ fn claude_can_manage_reminders() {
     // ...the app applies the inbox the same way:
     let mut s = core::load(&p.file);
     for (_, op) in core::pending_ops(&p.inbox) {
-        core::apply_op(&mut s, &op.unwrap(), core::now_ms()).unwrap();
+        let op = op.unwrap();
+        core::apply_op(&mut s, &op, core::now_ms()).unwrap_or_else(|e| panic!("{op}: {e}"));
     }
     assert_eq!(s.tasks.len(), 2);
     assert!(s.tasks.iter().any(|t| t.title() == "Existing task" && !t.done()));

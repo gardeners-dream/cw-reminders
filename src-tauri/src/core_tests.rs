@@ -259,6 +259,13 @@ fn inbox_round_trip() {
     let ops = pending_ops(&inbox);
     assert_eq!(ops.len(), 2);
     assert!(ops[0].1.is_none() && ops[1].1.as_ref().unwrap()["op"] == "add");
+    // Many changes in the same millisecond still come out in the order they were made.
+    let fresh = dir.join("order");
+    for n in 0..200 {
+        queue_op(&fresh, &json!({ "op": "prefs", "n": n })).unwrap();
+    }
+    let order: Vec<i64> = pending_ops(&fresh).iter().map(|(_, op)| op.as_ref().unwrap()["n"].as_i64().unwrap()).collect();
+    assert_eq!(order, (0..200).collect::<Vec<_>>());
     fs::remove_dir_all(dir).unwrap();
 }
 

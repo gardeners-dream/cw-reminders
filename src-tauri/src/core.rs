@@ -858,8 +858,12 @@ pub fn next_nudge(prefs: &Prefs, now: NaiveDateTime) -> Option<NaiveDateTime> {
 // and Claude never write the same file, and changes queue up while the app is closed.
 
 pub fn queue_op(inbox: &Path, op: &Value) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Files are applied in name order: the time, then a counter so that two changes made in
+    // the same millisecond (add, then update) keep their order.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(inbox)?;
-    let name = format!("{}-{}", now_ms(), new_id());
+    let name = format!("{}-{:06}-{}", now_ms(), SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000, new_id());
     let tmp = inbox.join(format!("{name}.tmp"));
     fs::write(&tmp, op.to_string())?;
     fs::rename(&tmp, inbox.join(format!("{name}.json")))
