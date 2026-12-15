@@ -39,13 +39,30 @@ assert.ok(!s.tasks.some(t => t.title === 'Call bank manager'));
 core.applyOp(s, { op: 'clearDone' });
 assert.ok(!s.tasks.some(t => t.done));
 assert.throws(() => add('   '), /needs a title/);
-// nudge hours
-const P = s.prefs;
-assert.ok(core.isNudgeHour(P, new Date(2026, 11, 14, 8, 0)));
-assert.ok(core.isNudgeHour(P, new Date(2026, 11, 14, 17, 0)));
-assert.ok(!core.isNudgeHour(P, new Date(2026, 11, 14, 18, 0)));
-assert.ok(!core.isNudgeHour(P, new Date(2026, 11, 14, 7, 0)));
-assert.ok(!core.isNudgeHour(P, new Date(2026, 11, 19, 10, 0))); // Saturday
-assert.ok(core.isNudgeHour({ ...P, weekends: true }, new Date(2026, 11, 19, 10, 0)));
-assert.strictEqual(core.nextNudge(P, new Date(2026, 11, 18, 17, 30)).toString(), new Date(2026, 11, 21, 8, 0).toString()); // Fri evening -> Mon 8:00
+// pop-up schedule (Mon 14 Dec 2026 is a Monday; Sat 19 Dec a Saturday)
+const P = { ...s.prefs };
+const at = (d, h, m = 0) => new Date(2026, 11, d, h, m);
+const T = (prefs, d) => core.isNudgeTime(prefs, d);
+assert.ok(T(P, at(14, 8)) && T(P, at(14, 17)) && T(P, at(14, 12)));
+assert.ok(!T(P, at(14, 7)) && !T(P, at(14, 18)) && !T(P, at(14, 12, 30)));
+assert.ok(!T(P, at(19, 10)));
+assert.ok(T({ ...P, weekends: true }, at(19, 10)));
+const P30 = { ...P, interval: 30 };
+assert.ok(T(P30, at(14, 8, 30)) && T(P30, at(14, 9)) && T(P30, at(14, 17)) && !T(P30, at(14, 17, 30)) && !T(P30, at(14, 9, 15)));
+const P2 = { ...P, interval: 120 };
+assert.deepStrictEqual([8, 9, 10, 12, 14, 16, 17].map(h => T(P2, at(14, h))), [true, false, true, true, true, true, false]);
+const P4 = { ...P, interval: 240 };
+assert.deepStrictEqual([8, 10, 12, 16, 17].map(h => T(P4, at(14, h))), [true, false, true, true, false]);
+const PD = { ...P, interval: 'daily', dailyTime: '07:45' };
+assert.ok(T(PD, at(14, 7, 45)) && !T(PD, at(14, 8)) && !T(PD, at(19, 7, 45)));
+assert.ok(!T({ ...P, nudges: false }, at(14, 9)));
+// due within 10 minutes after the time, not before
+assert.strictEqual(core.dueNudge(P30, at(14, 9, 4)).toString(), at(14, 9).toString());
+assert.strictEqual(core.dueNudge(P30, at(14, 9, 12)), null);
+assert.strictEqual(core.dueNudge(P, at(14, 8, 59)), null);
+// next pop-up
+assert.strictEqual(core.nextNudge(P, at(18, 17, 30)).toString(), at(21, 8).toString()); // Fri evening -> Mon 8:00
+assert.strictEqual(core.nextNudge(P30, at(14, 10, 5)).toString(), at(14, 10, 30).toString());
+assert.strictEqual(core.nextNudge(PD, at(14, 9)).toString(), at(15, 7, 45).toString());
+assert.strictEqual(core.nextNudge({ ...P, nudges: false }), null);
 console.log('core: all tests passed');

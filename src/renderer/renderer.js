@@ -21,16 +21,9 @@ const colour = t => t.urgent ? '#ff9d92' : t.source === 'claude' ? '#a9d1ff' : P
 const tilt = t => { let h = 0; for (const c of t.id) h = (h * 31 + c.charCodeAt(0)) | 0; return ((Math.abs(h) % 9) - 4) * 0.08 + 'deg'; };
 const active = () => state.tasks.filter(t => !t.done && !t.snoozeUntil);
 
-function nextNudgeLabel() {
-  const p = state.prefs; if (!p.nudges) return 'hourly nudge off';
-  const d = new Date(); d.setMinutes(0, 0, 0);
-  for (let i = 0; i < 24 * 9; i++) {
-    d.setHours(d.getHours() + 1);
-    const day = d.getDay();
-    if ((p.weekends || (day > 0 && day < 6)) && d.getHours() >= p.startHour && d.getHours() <= p.endHour) return 'next nudge ' + when(d.getTime());
-  }
-  return '';
-}
+let nextAt = null;
+function nextNudgeLabel() { return !state.prefs.nudges ? 'pop-ups off' : nextAt ? 'next pop-up ' + when(nextAt) : ''; }
+async function refreshNext() { nextAt = await api.nextNudge(); $('sub').textContent = `${active().length} to do · ${nextNudgeLabel()}`; if (!$('settings').hidden) $('sNext').textContent = nextAt ? 'Next pop-up: ' + when(nextAt) : 'Pop-ups are off.'; }
 
 const I = {
   tick: '<svg viewBox="0 0 12 12"><path d="M2.5 6.3l2.4 2.4L9.6 3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -54,6 +47,7 @@ function render() {
   const act = active(), snz = state.tasks.filter(t => !t.done && t.snoozeUntil).sort((a, b) => a.snoozeUntil - b.snoozeUntil), dn = state.tasks.filter(t => t.done);
   if (sel && !act.some(t => t.id === sel)) sel = null;
   $('sub').textContent = `${act.length} to do · ${nextNudgeLabel()}`;
+  refreshNext();
   const scroll = body.scrollTop;
   body.innerHTML = (act.length ? `<ul id="act">${act.map(t => row(t, '')).join('')}</ul>` : `<div class="empty"><b>All clear</b>Nothing to do right now.</div>`) +
     (snz.length ? `<div class="sec ${openSec.snz ? 'open' : ''}" data-s="snz"><div><button data-a="sec">Snoozed · ${snz.length}<i>›</i></button></div><ul>${snz.map(t => row(t, 'snzd')).join('')}</ul></div>` : '') +
@@ -70,15 +64,48 @@ async function act(op, undoText) {
   if (undoText) banner(undoText, true);
 }
 
-/* banner */
-let bt;
-function banner(text, undo) {
+/* banner: a message, optionally with one action button */
+let bt, bannerFn = null;
+function banner(text, action, keep) {
+  if (action === true) action = { label: 'Undo', fn: () => act({ op: 'undo' }) };
+  bannerFn = action ? action.fn : null;
   $('bannerText').textContent = text;
-  $('banner').className = 'banner show' + (undo ? ' undo' : '');
-  clearTimeout(bt); bt = setTimeout(() => $('banner').className = 'banner', undo ? 6000 : 12000);
+  $('bannerAct').textContent = action ? action.label : '';
+  $('banner').className = 'banner show' + (action ? ' act' : '');
+  clearTimeout(bt);
+  if (!keep) bt = setTimeout(() => $('banner').className = 'banner', action ? 6000 : 12000);
 }
-$('bannerUndo').onclick = () => { act({ op: 'undo' }); $('banner').className = 'banner'; };
-$('banner').addEventListener('click', e => { if (e.target.id !== 'bannerUndo') $('banner').className = 'banner'; });
+const hideBanner = () => { clearTimeout(bt); $('banner').className = 'banner'; };
+$('bannerAct').onclick = () => { const f = bannerFn; hideBanner(); if (f) f(); };
+$('banner').addEventListener('click', e => { if (e.target.id !== 'bannerAct') hideBanner(); });
+
+/* updates */
+const RELEASES = 'https://github.com/gardeners-dream/cw-reminders/releases/latest';
+let upd = { state: 'idle' };
+function showUpdate(u) {
+  upd = u;
+  const m = u.manual;
+  if (u.state === 'checking' && m) banner('Checking for updates…', null, true);
+  else if (u.state === 'none' && m) banner(`You're up to date (version ${u.current}).`);
+  else if (u.state === 'available') banner(`Version ${u.version} is available.`, { label: 'Install', fn: () => api.downloadUpdate() }, true);
+  else if (u.state === 'downloading') banner(`Downloading update… ${u.percent || 0}%`, null, true);
+  else if (u.state === 'ready') banner(`Version ${u.version} is ready.`, { label: 'Restart now', fn: () => api.installUpdate() }, true);
+  else if (u.state === 'error' && m) banner(`Couldn't check for updates: ${u.error || 'no connection'}`);
+  else if (u.state === 'unsupported' && m) banner('This copy can\'t update itself. Install the latest Setup.exe once, then updates work from here.', { label: 'Download', fn: () => window.open(RELEASES) }, true);
+}
+function moreMenu(anchor) {
+  const r = anchor.getBoundingClientRect();
+  const label = upd.state === 'ready' ? `Restart to install ${upd.version}` : upd.state === 'downloading' ? `Downloading… ${upd.percent || 0}%` : upd.state === 'available' ? `Install version ${upd.version}` : 'Check for updates';
+  const m = openMenu(`<button data-c="set"><b>Settings…</b></button><button data-c="upd"><b>${esc(label)}</b></button><p>Sticky Reminders ${esc(upd.current || '')}</p>`, r.right - 200, r.bottom + 4);
+  m.addEventListener('click', e => {
+    if (e.target.closest('[data-c=set]')) { closeMenu(); openSettings(); return; }
+    if (!e.target.closest('[data-c=upd]')) return; closeMenu();
+    if (upd.state === 'ready') api.installUpdate(); else if (upd.state === 'available') api.downloadUpdate(); else if (upd.state !== 'downloading') api.checkUpdates();
+  });
+}
+$('bMore').onclick = e => { e.stopPropagation(); moreMenu(e.currentTarget); };
+api.on('update', showUpdate);
+api.updateState().then(u => { upd = u; if (['available', 'ready'].includes(u.state)) showUpdate(u); });
 
 /* chime */
 function chime() {
@@ -136,7 +163,7 @@ function rowMenu(id, x, y) {
     if (c === 'snooze') { const z = body.querySelector(`.row[data-id="${CSS.escape(id)}"] .zz`); if (z) snoozeMenu(id, z); }
   });
 }
-document.addEventListener('pointerdown', e => { if (menu && !menu.contains(e.target)) closeMenu(); });
+document.addEventListener('pointerdown', e => { if (menu && !menu.contains(e.target) && !e.target.closest('#bMore')) closeMenu(); });
 
 /* editing */
 function startEdit(id) { editing = id; render(); }
@@ -220,10 +247,11 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey && k === 'z' && !inInput) { e.preventDefault(); act({ op: 'undo' }); return; }
   if (k === 'escape') {
     if (menu) { closeMenu(); return; }
+    if (!$('settings').hidden) { closeSettings(); return; }
     if (inInput) { e.target.blur(); return; }
     api.hide(); return;
   }
-  if (inInput || menu) return;
+  if (inInput || menu || !$('settings').hidden) return;
   const a = active(), i = a.findIndex(t => t.id === sel);
   if (k === 'n' || (e.ctrlKey && k === 'n')) { e.preventDefault(); focusNew(); return; }
   if (k === 'arrowdown' || k === 'arrowup') {
@@ -241,8 +269,37 @@ document.addEventListener('keydown', e => {
   else if (k === 'delete' || k === 'backspace') act({ op: 'delete', id: sel }, 'Deleted');
 });
 
+
+/* settings */
+{
+  const hours = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${String(h).padStart(2, '0')}:00</option>`).join('');
+  $('sStart').innerHTML = hours; $('sEnd').innerHTML = hours;
+}
+function fillSettings() {
+  const p = state.prefs;
+  $('sInt').value = !p.nudges ? 'off' : String(p.interval ?? 60);
+  $('sDaily').value = p.dailyTime || '09:00';
+  $('sStart').value = String(p.startHour ?? 8); $('sEnd').value = String(p.endHour ?? 17);
+  $('fDaily').hidden = $('sInt').value !== 'daily';
+  $('fHours').hidden = ['daily', 'off'].includes($('sInt').value);
+  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false;
+  $('sVer').textContent = 'Sticky Reminders ' + (upd.current || '');
+  refreshNext();
+}
+async function openSettings() { closeMenu(); $('settings').hidden = false; fillSettings(); $('sAuto').checked = await api.autostart(); $('sInt').focus(); }
+function closeSettings() { $('settings').hidden = true; }
+const setPref = prefs => act({ op: 'prefs', prefs });
+$('sInt').addEventListener('change', e => { const v = e.target.value; setPref(v === 'off' ? { nudges: false } : { nudges: true, interval: v === 'daily' ? 'daily' : +v }); });
+$('sDaily').addEventListener('change', e => { if (e.target.value) setPref({ dailyTime: e.target.value }); });
+$('sStart').addEventListener('change', e => { const v = +e.target.value; setPref({ startHour: v, endHour: Math.max(v, +$('sEnd').value) }); });
+$('sEnd').addEventListener('change', e => { const v = +e.target.value; setPref({ endHour: v, startHour: Math.min(v, +$('sStart').value) }); });
+[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
+$('sDone').onclick = closeSettings;
+$('sUpd').onclick = () => { closeSettings(); api.checkUpdates(); };
+api.on('open-settings', openSettings);
+
 /* from the main process */
-api.on('state', s => { state = s; if (!dragging && !editing) render(); });
+api.on('state', s => { state = s; if (!dragging && !editing) render(); if (!$('settings').hidden) fillSettings(); });
 api.on('mode', m => { mode = m; render(); });
 api.on('focus-new', focusNew);
 api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime(); });

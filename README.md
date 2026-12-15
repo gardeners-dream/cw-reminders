@@ -1,9 +1,10 @@
 # Sticky Reminders
 
-A small Windows desktop app for hourly reminders, in a sticky-note style. You can type reminders into it yourself, or Claude can add them.
+A small Windows desktop app for reminders that pop up on a schedule, in a sticky-note style. You can type reminders into it yourself, or Claude can add them.
 
 - Sits in the bottom-right of your **main** screen, taking about a tenth of it. It can expand upwards, go to the centre or go full screen (Ctrl+1–4), and drag-and-snap moves it between those.
-- Comes to the front at **every hour from 8:00 to 17:00**, Monday to Friday, with a soft chime. Weekends, sound and hours can be changed from the tray.
+- Comes to the front on a schedule: every 30 minutes (on the hour and half past), every hour, every 2 or 4 hours between your start and end hours, or once a day at a set time. The default is every hour from 8:00 to 17:00, Monday to Friday, with a soft chime. Change it in **⋯ → Settings** or from the tray.
+- **Check for updates** in the ⋯ menu or the tray installs new versions from this repository's Releases.
 - Add, drag to reprioritise, tick to complete, snooze (1 hour, tomorrow 8:00, next week or a set time), edit, mark urgent and delete, with undo.
 - Starts with Windows and lives in the tray. Ctrl+Alt+R shows it from anywhere.
 - **Claude:** an MCP server is included (`src/mcp-server.js`), run by the app's own exe, so no separate Node install is needed. Use the tray menu to connect Claude Desktop, or to copy the Claude Code command.
@@ -32,6 +33,20 @@ npm start
 ```bash
 npm test
 ```
+
+## Releasing an update
+
+Bump `version` in `package.json`, commit, then push a matching tag:
+
+```bash
+git tag v1.0.3
+```
+
+```bash
+git push origin main v1.0.3
+```
+
+The **Build and publish Windows installer** workflow builds on Windows and publishes the Release (`Sticky-Reminders-Setup-x.y.z.exe` + `latest.yml`), which installed copies pick up through **Check for updates**.
 
 ## Build
 

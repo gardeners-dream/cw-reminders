@@ -23,7 +23,7 @@ function defaultState() {
   return {
     version: 1,
     tasks: [],
-    prefs: { mode: 'corner', nudges: true, weekends: false, startHour: 8, endHour: 17, sound: true, onTop: false, snap: true }
+    prefs: { mode: 'corner', nudges: true, interval: 60, dailyTime: '09:00', weekends: false, startHour: 8, endHour: 17, sound: true, onTop: false, snap: true }
   };
 }
 
@@ -162,17 +162,36 @@ function wakeDue(state, now = Date.now()) {
   return woke;
 }
 
-function isNudgeHour(prefs, d = new Date()) {
+// Pop-up schedule. interval: 30, 60, 120 or 240 minutes, counted from startHour
+// (so 30 = on the hour and half past, 60 = on the hour) up to endHour:00, or
+// 'daily' at dailyTime ("HH:MM"). Weekends are skipped unless prefs.weekends.
+const INTERVALS = [30, 60, 120, 240, 'daily'];
+function isNudgeTime(prefs, d = new Date()) {
   if (!prefs.nudges) return false;
   const day = d.getDay();
   if (!prefs.weekends && (day === 0 || day === 6)) return false;
-  return d.getHours() >= prefs.startHour && d.getHours() <= prefs.endHour;
+  const iv = INTERVALS.includes(prefs.interval) ? prefs.interval : 60;
+  const mins = d.getHours() * 60 + d.getMinutes();
+  if (iv === 'daily') {
+    const m = String(prefs.dailyTime || '09:00').match(/^(\d{1,2}):(\d{2})$/);
+    return !!m && mins === (+m[1]) * 60 + (+m[2]);
+  }
+  const start = (prefs.startHour ?? 8) * 60, end = (prefs.endHour ?? 17) * 60;
+  return mins >= start && mins <= end && (mins - start) % iv === 0;
 }
-
+// The pop-up time that is due now: one that passed less than `grace` ms ago.
+function dueNudge(prefs, now = new Date(), grace = 10 * 60e3) {
+  const d = new Date(now); d.setSeconds(0, 0);
+  for (let i = 0; i * 60e3 < grace; i++) {
+    if (isNudgeTime(prefs, d)) return d;
+    d.setMinutes(d.getMinutes() - 1);
+  }
+  return null;
+}
 function nextNudge(prefs, now = new Date()) {
   if (!prefs.nudges) return null;
-  const d = new Date(now); d.setMinutes(0, 0, 0);
-  for (let i = 0; i < 24 * 9; i++) { d.setHours(d.getHours() + 1); if (isNudgeHour(prefs, d)) return d; }
+  const d = new Date(now); d.setSeconds(0, 0);
+  for (let i = 0; i < 60 * 24 * 9; i++) { d.setMinutes(d.getMinutes() + 1); if (isNudgeTime(prefs, d)) return d; }
   return null;
 }
 
@@ -190,4 +209,4 @@ function pendingOps(inbox) {
   return files.map(f => { const p = path.join(inbox, f); try { return { file: p, op: JSON.parse(fs.readFileSync(p, 'utf8')) }; } catch { return { file: p, op: null }; } });
 }
 
-module.exports = { APP_DIR_NAME, COLOURS, dataDir, paths, newId, defaultState, load, save, writeAtomic, resolveWhen, isActive, activeTasks, find, applyOp, wakeDue, isNudgeHour, nextNudge, queueOp, pendingOps };
+module.exports = { APP_DIR_NAME, COLOURS, dataDir, paths, newId, defaultState, load, save, writeAtomic, resolveWhen, isActive, activeTasks, find, applyOp, wakeDue, INTERVALS, isNudgeTime, dueNudge, nextNudge, queueOp, pendingOps };

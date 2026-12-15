@@ -1,7 +1,7 @@
 {
   "name": "sticky-reminders",
   "productName": "Sticky Reminders",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Hourly sticky-note reminders for your desktop, which Claude can add to.",
   "main": "src/main.js",
   "author": "Sticky Reminders",
@@ -10,7 +10,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node test/core.test.js && node test/mcp.test.js",
-    "dist": "electron-builder --win nsis"
+    "dist": "electron-builder --win nsis --x64 --publish never"
   },
   "build": {
     "appId": "com.stickyreminders.app",
@@ -54,10 +54,25 @@
       "shortcutName": "Sticky Reminders",
       "artifactName": "Sticky-Reminders-Setup-${version}.exe",
       "deleteAppDataOnUninstall": false
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "gardeners-dream",
+        "repo": "cw-reminders",
+        "releaseType": "release"
+      }
+    ]
   },
   "devDependencies": {
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gardeners-dream/cw-reminders.git"
   }
 }

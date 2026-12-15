@@ -116,13 +116,16 @@ function act(op, { user = true } = {}) {
   try { core.applyOp(state, op); }
   catch (e) { return { ok: false, error: e.message }; }
   if (user && op.op !== 'prefs') { undoStack.push(JSON.parse(before)); if (undoStack.length > 30) undoStack.shift(); }
-  if (op.op === 'prefs') applyPrefs();
+  if (op.op === 'prefs') applyPrefs(op.prefs || {});
   persist(); broadcast();
   return { ok: true };
 }
 
-function applyPrefs() {
+function applyPrefs(changed = {}) {
   if (win) win.setAlwaysOnTop(!!state.prefs.onTop);
+  if ('autostart' in changed && app.isPackaged) setAutostart(!!changed.autostart);
+  // Changing the schedule shouldn't fire a pop-up for a time that has just passed.
+  if ('interval' in changed || 'dailyTime' in changed || 'startHour' in changed || 'endHour' in changed) markNudged();
 }
 
 // Pick up changes that Claude (or anything else) dropped in the inbox folder.
@@ -149,7 +152,7 @@ function drainInbox() {
   }
 }
 
-/* ---------- hourly nudge and snoozes ---------- */
+/* ---------- scheduled pop-ups and snoozes ---------- */
 function tick() {
   const now = new Date();
   const woke = core.wakeDue(state, now.getTime());
@@ -158,16 +161,18 @@ function tick() {
     showWindow({ mode: ['centre', 'full', 'tall'].includes(state.prefs.mode) ? undefined : 'corner' });
     win.webContents.send('nudge', { kind: 'snooze', sound: true, text: woke.length === 1 ? `Back from snooze: ${woke[0].title}` : `${woke.length} reminders are back from snooze` });
   }
-  const key = now.toDateString() + ' ' + now.getHours();
-  if (core.isNudgeHour(state.prefs, now) && now.getMinutes() < 10 && key !== lastNudgeKey) {
-    lastNudgeKey = key;
+  const due = core.dueNudge(state.prefs, now);
+  if (due && due.getTime() !== lastNudgeKey) {
+    lastNudgeKey = due.getTime();
     const open = core.activeTasks(state).length;
     if (!win.isVisible() || win.isMinimized()) showWindow({ mode: 'corner' });
     else showWindow();
-    const hh = String(now.getHours()).padStart(2, '0') + ':00';
-    win.webContents.send('nudge', { kind: 'hour', sound: true, text: `It's ${hh}. ` + (open ? `${open} reminder${open > 1 ? 's' : ''} still open.` : 'Nothing left. Enjoy the hour.') });
+    const hm = due.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    win.webContents.send('nudge', { kind: 'hour', sound: true, text: `It's ${hm}. ` + (open ? `${open} reminder${open > 1 ? 's' : ''} still open.` : 'Nothing left. Enjoy the break.') });
   }
 }
+// Treat any pop-up time that has just passed as already shown.
+function markNudged() { const d = core.dueNudge(state.prefs, new Date()); lastNudgeKey = d ? d.getTime() : null; }
 
 /* ---------- start with Windows ---------- */
 function loginExe() { return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath; }
@@ -223,6 +228,40 @@ function claudeCodeCommand() {
   return `claude mcp add sticky-reminders --scope user -e ELECTRON_RUN_AS_NODE=1 -- "${c.command}" "${c.args[0]}"`;
 }
 
+
+/* ---------- updates (from GitHub Releases) ---------- */
+// Only the one-click installer build can update itself; dev runs and zip installs can't.
+const canUpdate = app.isPackaged && process.platform === 'win32' && fs.existsSync(path.join(process.resourcesPath, 'app-update.yml')) && !process.env.PORTABLE_EXECUTABLE_FILE;
+let updater = null, update = { state: 'idle', version: null, percent: 0, current: app.getVersion() };
+function sendUpdate(extra = {}) { Object.assign(update, extra); if (win && !win.isDestroyed()) win.webContents.send('update', update); refreshTray(); }
+function initUpdater() {
+  if (!canUpdate) return;
+  updater = require('electron-updater').autoUpdater;
+  updater.autoDownload = false;          // ask first
+  updater.autoInstallOnAppQuit = true;   // once downloaded, install when the app closes
+  updater.on('checking-for-update', () => sendUpdate({ state: 'checking' }));
+  updater.on('update-available', i => sendUpdate({ state: 'available', version: i.version }));
+  updater.on('update-not-available', () => sendUpdate({ state: 'none' }));
+  updater.on('download-progress', p => sendUpdate({ state: 'downloading', percent: Math.round(p.percent) }));
+  updater.on('update-downloaded', i => sendUpdate({ state: 'ready', version: i.version }));
+  updater.on('error', e => sendUpdate({ state: 'error', error: String(e && e.message || e).split('\n')[0].slice(0, 160) }));
+  // A quiet check shortly after start, then once a day.
+  setTimeout(() => checkUpdates(false), 60e3);
+  setInterval(() => checkUpdates(false), 24 * 3600e3);
+}
+function checkUpdates(manual) {
+  if (!updater) {
+    if (manual) sendUpdate({ state: 'unsupported', manual });
+    return;
+  }
+  if (['downloading', 'ready'].includes(update.state)) return sendUpdate({ manual });
+  update.manual = manual;
+  updater.checkForUpdates().catch(e => sendUpdate({ state: 'error', error: String(e.message || e).split('\n')[0] }));
+  if (manual) showWindow();
+}
+function downloadUpdate() { if (updater && update.state === 'available') { sendUpdate({ state: 'downloading', percent: 0 }); updater.downloadUpdate().catch(() => {}); } }
+function installUpdate() { if (updater && update.state === 'ready') { quitting = true; setImmediate(() => updater.quitAndInstall(true, true)); } }
+
 /* ---------- tray ---------- */
 function refreshTray() {
   if (!tray) return;
@@ -234,16 +273,20 @@ function refreshTray() {
     { label: 'New reminder', accelerator: 'Ctrl+Alt+R', click: () => { showWindow(); win.webContents.send('focus-new'); } },
     { type: 'separator' },
     { label: 'Window', submenu: [['Corner', 'corner'], ['Tall', 'tall'], ['Centre', 'centre'], ['Full screen', 'full']].map(([l, m]) => ({ label: l, type: 'radio', checked: p.mode === m, click: () => { showWindow(); setMode(m); } })) },
-    toggle(`Hourly nudge (${p.startHour}:00 to ${p.endHour}:00)`, 'nudges'),
-    toggle('Include weekends', 'weekends'),
-    toggle('Sound', 'sound'),
-    toggle('Always on top', 'onTop'),
-    toggle('Snap to corner/centre after dragging', 'snap'),
-    { label: 'Start with Windows', type: 'checkbox', checked: getAutostart(), click: i => setAutostart(i.checked) },
+    { label: 'Pop up', submenu: [
+      { label: 'On', type: 'checkbox', checked: !!p.nudges, click: () => act({ op: 'prefs', prefs: { nudges: !p.nudges } }, { user: false }) },
+      { type: 'separator' },
+      ...[[30, 'Every 30 minutes'], [60, 'Every hour'], [120, 'Every 2 hours'], [240, 'Every 4 hours'], ['daily', `Once a day at ${p.dailyTime}`]].map(([v, l]) =>
+        ({ label: l, type: 'radio', checked: p.interval === v, click: () => act({ op: 'prefs', prefs: { interval: v, nudges: true } }, { user: false }) }))] },
+    { label: 'Settings…', click: () => { showWindow(); win.webContents.send('open-settings'); } },
     { type: 'separator' },
     { label: 'Connect to Claude Desktop…', click: connectClaudeDesktop },
     { label: 'Copy Claude Code command', click: () => clipboard.writeText(claudeCodeCommand()) },
     { label: 'Open data folder', click: () => shell.openPath(P.dir) },
+    { type: 'separator' },
+    { label: update.state === 'ready' ? `Restart to install ${update.version}` : update.state === 'downloading' ? `Downloading update… ${update.percent}%` : 'Check for updates…',
+      enabled: update.state !== 'downloading', click: () => update.state === 'ready' ? installUpdate() : checkUpdates(true) },
+    { label: `Version ${app.getVersion()}`, enabled: false },
     { type: 'separator' },
     { label: 'Quit', click: () => { quitting = true; app.quit(); } }
   ]));
@@ -262,21 +305,28 @@ ipcMain.handle('act', (e, op) => act(op));
 ipcMain.handle('mode', () => state.prefs.mode);
 ipcMain.on('mode', (e, m) => setMode(m));
 ipcMain.on('hide', () => win.hide());
+ipcMain.handle('next-nudge', () => { const d = core.nextNudge(state.prefs); return d ? d.getTime() : null; });
+ipcMain.handle('autostart', () => app.isPackaged ? getAutostart() : state.prefs.autostart !== false);
+ipcMain.handle('update-state', () => ({ ...update, supported: canUpdate }));
+ipcMain.on('update-check', () => checkUpdates(true));
+ipcMain.on('update-download', downloadUpdate);
+ipcMain.on('update-install', installUpdate);
 
 /* ---------- start ---------- */
 app.on('second-instance', () => showWindow());
 app.whenReady().then(() => {
   fs.mkdirSync(P.inbox, { recursive: true });
   // First run: start with Windows by default (installed build only).
-  if (app.isPackaged && !state.prefs.autostartSet) { setAutostart(true); state.prefs.autostartSet = true; }
+  // Start with Windows (on by default). Re-registered on every start so it always points at this copy of the exe.
+  if (app.isPackaged && state.prefs.autostart !== false) setAutostart(true);
   if (!state.tasks.length && !state.prefs.welcomed) {
     state.prefs.welcomed = true;
     ['Drag notes by the ☰ handle to reprioritise', 'Right-click a note to edit, mark urgent or delete', 'Snooze with the clock: 1 hour, tomorrow or next week']
       .forEach(title => core.applyOp(state, { op: 'add', task: { title, note: 'Tip' } }));
   }
   core.wakeDue(state); persist();
-  const now = new Date(); lastNudgeKey = now.toDateString() + ' ' + now.getHours();
-  createWindow(); createTray();
+  markNudged();
+  createWindow(); createTray(); initUpdater();
   drainInbox();
   try { fs.watch(P.inbox, () => setTimeout(drainInbox, 150)); } catch {}
   setInterval(drainInbox, 3000);
