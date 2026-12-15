@@ -65,7 +65,7 @@ public static class AppWin {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  // The app's real window: visible, titled "Sticky Reminders", with some area. (Process.MainWindowHandle
+  // The app's real window: visible, titled "Sticky Reminders" (or "Sticky Reminders (3)"), with some area. (Process.MainWindowHandle
   // is no use here: the app also owns invisible zero-sized helper windows that count as "visible".)
   public static IntPtr Find(int pid) {
     IntPtr found = IntPtr.Zero;
@@ -73,7 +73,7 @@ public static class AppWin {
       uint p; GetWindowThreadProcessId(h, out p); RECT r;
       if (p == (uint)pid && IsWindowVisible(h) && GetWindowRect(h, out r) && r.R - r.L > 50 && r.B - r.T > 50) {
         var s = new StringBuilder(128); GetWindowText(h, s, 128);
-        if (s.ToString() == "Sticky Reminders") { found = h; return false; }
+        if (s.ToString() == "Sticky Reminders" || s.ToString().StartsWith("Sticky Reminders (")) { found = h; return false; }
       }
       return true;
     }, IntPtr.Zero);
@@ -221,11 +221,12 @@ Say "New installer: $(MB (Get-Item $Installer).Length) ($((Get-Item $Installer).
 
 Stage 'Reminders as version 1.0.2 left them' {
   New-Item -ItemType Directory -Force -Path (Join-Path $data 'inbox') | Out-Null
+  # The completed one was ticked an hour ago (completed reminders are cleared after a week).
   $seed = [ordered]@{
     version = 1
     tasks = @(
       [ordered]@{ id = '3fa9c1d2'; title = 'Call the bank'; note = 'Today 3pm'; urgent = $true; source = 'claude'; color = 2; created = 1797246000000; done = $false; snoozeUntil = $null },
-      [ordered]@{ id = 'aa11bb22'; title = "Book MOT `u{2014} caf`u{e9}"; note = ''; urgent = $false; source = 'me'; color = 0; created = 1797246000001; done = $true; snoozeUntil = $null; doneAt = 1797249600000 },
+      [ordered]@{ id = 'aa11bb22'; title = "Book MOT `u{2014} caf`u{e9}"; note = ''; urgent = $false; source = 'me'; color = 0; created = 1797246000001; done = $true; snoozeUntil = $null; doneAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 3600000 },
       [ordered]@{ id = 'cc33dd44'; title = 'Back in 2040'; note = ''; urgent = $false; source = 'me'; color = 3; created = 1797246000002; done = $false; snoozeUntil = 2208988800000 }
     )
     prefs = [ordered]@{ mode = 'corner'; nudges = $false; interval = 60; dailyTime = '09:00'; weekends = $false; startHour = 8; endHour = 17; sound = $false; onTop = $false; snap = $true; welcomed = $true; unloadAfterSeconds = 60 }
