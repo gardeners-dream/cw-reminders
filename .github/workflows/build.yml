@@ -69,14 +69,13 @@ jobs:
         timeout-minutes: 25
         run: |
           $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
-          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt
+          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt -Shots shots
       - if: always() && steps.ver.outputs.skip == 'false'
         name: Report
         run: |
           [ -f windows-check.txt ] || exit 0
           cat windows-check.txt >> "$GITHUB_STEP_SUMMARY"
-          body=$(tr -d '\r' < windows-check.txt | sed 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
-          if grep -q '^FAIL' windows-check.txt; then echo "::error title=Windows check::$body"; else echo "::notice title=Windows check::$body"; fi
+          node scripts/ci-annotate.js "Windows check" windows-check.txt "--error-if=^FAIL"
       - if: steps.ver.outputs.skip == 'false'
         name: Publish release ${{ steps.ver.outputs.tag }}
         env:

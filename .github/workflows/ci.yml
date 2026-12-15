@@ -53,19 +53,35 @@ jobs:
         timeout-minutes: 25
         run: |
           $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
-          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt
+          ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt -Shots shots
       - name: Report
         if: always()
         run: |
           [ -f windows-check.txt ] || exit 0
           cat windows-check.txt >> "$GITHUB_STEP_SUMMARY"
-          body=$(tr -d '\r' < windows-check.txt | sed 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
-          if grep -q '^FAIL' windows-check.txt; then echo "::error title=Windows check::$body"; else echo "::notice title=Windows check::$body"; fi
+          node scripts/ci-annotate.js "Windows check" windows-check.txt "--error-if=^FAIL"
+      - name: Screenshot v1-corner (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v1-corner" shots/v1-corner.jpg --base64
+      - name: Screenshot v2-corner (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-corner" shots/v2-corner.jpg --base64
+      - name: Screenshot v2-typed (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-typed" shots/v2-typed.jpg --base64
+      - name: Screenshot v2-full (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-full" shots/v2-full.jpg --base64
+      - name: Screenshot v2-claude-added (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-claude-added" shots/v2-claude-added.jpg --base64
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-check
-          path: windows-check.txt
+          path: |
+            windows-check.txt
+            shots
           if-no-files-found: ignore
   linux:
     name: Tests on Linux, interface in Chromium

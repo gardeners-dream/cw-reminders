@@ -4,12 +4,16 @@
 #     new app running, Claude still connected
 #   - talks to the installed exe's Claude (MCP) server over stdin/stdout
 #   - measures both versions: size, time to window, memory, idle CPU
+#   - drives the real window with the keyboard and mouse (sizes, typing, drag
+#     to snap, hide, global shortcut) and takes screenshots of both versions
 #   - checks an update over itself and the uninstaller
-# Writes a plain-text report; exits 1 if any check failed.
+# Writes a plain-text report; exits 1 if any check failed. Checks that depend on
+# the test machine having a normal interactive desktop are reported but don't fail the run.
 param(
   [Parameter(Mandatory)][string]$Installer,
   [string]$OldInstaller = '',
-  [string]$Report = 'windows-check.txt'
+  [string]$Report = 'windows-check.txt',
+  [string]$Shots = 'shots'
 )
 $ErrorActionPreference = 'Stop'
 $failed = 0
@@ -43,7 +47,92 @@ $uninst  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $runKey  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $claude  = Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'
 
-Add-Type -Namespace Win -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class AppWin {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  // The app's real window: visible, titled "Sticky Reminders", with some area. (Process.MainWindowHandle
+  // is no use here: the app also owns invisible zero-sized helper windows that count as "visible".)
+  public static IntPtr Find(int pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p); RECT r;
+      if (p == (uint)pid && IsWindowVisible(h) && GetWindowRect(h, out r) && r.R - r.L > 50 && r.B - r.T > 50) {
+        var s = new StringBuilder(128); GetWindowText(h, s, 128);
+        if (s.ToString() == "Sticky Reminders") { found = h; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+$Shots = [System.IO.Path]::GetFullPath($Shots); New-Item -ItemType Directory -Force -Path $Shots | Out-Null
+
+# The window's place on screen as "x,y WxH" (empty if it has no visible window).
+function WinRect([System.Diagnostics.Process]$p) {
+  $r = New-Object 'AppWin+RECT'; $h = [AppWin]::Find($p.Id)
+  if ($h -eq [IntPtr]::Zero -or -not [AppWin]::GetWindowRect($h, [ref]$r)) { return '' }
+  "$($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T)"
+}
+# Where each size should be on this machine's main screen (the arithmetic of src-tauri/src/layout.rs at 100% scaling).
+function Expected([string]$mode) {
+  $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; $m = 12
+  $rd = { param($v) [int][math]::Round($v, [MidpointRounding]::AwayFromZero) }
+  $w = [math]::Min($wa.Width - 2 * $m, [math]::Max(380, (& $rd ($wa.Width * 0.316)))); $h = [math]::Min($wa.Height - 2 * $m, [math]::Max(300, (& $rd ($wa.Height * 0.316))))
+  switch ($mode) {
+    'tall'   { "$($wa.X + $wa.Width - $w - $m),$($wa.Y + $m) ${w}x$($wa.Height - 2 * $m)" }
+    'centre' { $cw = [math]::Min($wa.Width - 48, [math]::Max(560, (& $rd ($wa.Width * 0.46)))); $ch = [math]::Min($wa.Height - 48, (& $rd ($wa.Height * 0.78)))
+               "$($wa.X + (& $rd (($wa.Width - $cw) / 2))),$($wa.Y + (& $rd (($wa.Height - $ch) / 2))) ${cw}x$ch" }
+    'full'   { "$($wa.X),$($wa.Y) $($wa.Width)x$($wa.Height)" }
+    default  { "$($wa.X + $wa.Width - $w - $m),$($wa.Y + $wa.Height - $h - $m) ${w}x$h" }
+  }
+}
+function WaitRect([System.Diagnostics.Process]$p, [string]$want, [int]$ms = 4000) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $ms -and (WinRect $p) -ne $want) { Start-Sleep -Milliseconds 100 }
+  (WinRect $p) -eq $want
+}
+function Shot([System.Diagnostics.Process]$p, [string]$name) {
+  try {
+    $r = New-Object 'AppWin+RECT'
+    if (-not [AppWin]::GetWindowRect([AppWin]::Find($p.Id), [ref]$r)) { throw 'no window' }
+    $w = $r.R - $r.L; $h = $r.B - $r.T
+    $bmp = New-Object System.Drawing.Bitmap $w, $h; $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size); $g.Dispose()
+    $bmp.Save((Join-Path $Shots "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    # A small JPEG as well (at most 640 wide, about 13 KB), small enough to attach to the commit as text.
+    if ($w -gt 640) { $small = New-Object System.Drawing.Bitmap $bmp, 640, ([int]($h * 640 / $w)); $bmp.Dispose(); $bmp = $small }
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+    $jpg = Join-Path $Shots "$name.jpg"
+    foreach ($q in 70, 55, 40, 28, 18) {
+      $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
+      $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]$q)
+      $bmp.Save($jpg, $codec, $ep)
+      if ((Get-Item $jpg).Length -le 13000) { break }
+    }
+    $bmp.Dispose()
+    Say "screenshot ${name}: ${w}x$h"
+  } catch { Say "note  screenshot $name failed: $($_.Exception.Message)" }
+}
+function Keys([string]$k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 500 }
+function Mouse([int]$x, [int]$y, [string]$what = 'move') {
+  [AppWin]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 30
+  if ($what -eq 'down') { [AppWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero) }
+  if ($what -eq 'up') { [AppWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero) }
+  if ($what -eq 'click') { [AppWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40; [AppWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero) }
+}
 
 function Tree([int]$root) {
   $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId
@@ -66,8 +155,8 @@ function Usage([int]$root) {
 function WaitWindow([System.Diagnostics.Process]$p, [int]$timeoutMs = 40000) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-    $p.Refresh(); if ($p.HasExited) { return -1 }
-    if ($p.MainWindowHandle -ne [IntPtr]::Zero) { return $sw.ElapsedMilliseconds }
+    if ($p.HasExited) { return -1 }
+    if ([AppWin]::Find($p.Id) -ne [IntPtr]::Zero) { return $sw.ElapsedMilliseconds }
     Start-Sleep -Milliseconds 5
   }
   -1
@@ -93,15 +182,24 @@ function Measure-App([string]$label, [string]$exe, [string]$procName) {
   $warm = @($times | Select-Object -Skip 1 | Sort-Object)
   $median = if ($warm.Count) { $warm[[int][math]::Floor(($warm.Count - 1) / 2)] } else { $times[0] }
   Say "$label start to window: first $($times[0]) ms, then $($warm -join ', ') ms (median $median ms)"
-  Start-Sleep -Seconds 25
+  # Both versions look for updates a minute after starting; measure once that is out of the way.
+  Start-Sleep -Seconds 90
   $a = Usage $p.Id
   Start-Sleep -Seconds 60
   $b = Usage $p.Id
-  Say "$label idle, window showing: $($a.n) processes ($($a.names)); memory $(MB $a.private) private working set, $(MB $a.ws) working set"
-  Say ("$label idle CPU: {0:N0} ms of CPU in 60 s ({1:N2}% of one core)" -f ($b.cpu - $a.cpu), (($b.cpu - $a.cpu) / 600))
+  Say "$label idle, window showing: $($b.n) processes ($($b.names)); memory $(MB $b.private) private working set, $(MB $b.ws) working set"
+  Say ("$label idle CPU, window showing: {0:N0} ms of CPU in 60 s ({1:N2}% of one core)" -f ($b.cpu - $a.cpu), (($b.cpu - $a.cpu) / 600))
   $p
 }
 function Tasks { (Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json).tasks }
+# Add a reminder the way Claude does: one call to the installed exe's MCP server.
+function core-add([string]$title) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new($newExe, '--mcp')
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+  $m = [System.Diagnostics.Process]::Start($psi)
+  $m.StandardInput.WriteLine((@{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = 'add_reminder'; arguments = @{ title = $title } } } | ConvertTo-Json -Depth 6 -Compress))
+  $m.StandardInput.Close(); [void]$m.StandardOutput.ReadToEndAsync().Wait(10000); [void]$m.WaitForExit(5000)
+}
 
 $wv = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue).pv
 $os = (Get-CimInstance Win32_OperatingSystem)
@@ -134,6 +232,7 @@ if ($OldInstaller) {
     Check (Test-Path "$uninst\$guid") '1.0.2 uninstall entry is where the new installer expects it'
     Say "1.0.2 installed size: $(MB (DirSize $oldDir))"
     $script:oldProc = Measure-App '1.0.2' $oldExe 'Sticky Reminders'
+    if ($script:oldProc) { Say "1.0.2 window: $(WinRect $script:oldProc) (expected corner: $(Expected 'corner'))"; Shot $script:oldProc 'v1-corner' }
     $run = Get-ItemProperty $runKey -ErrorAction SilentlyContinue
     $names = @($run.PSObject.Properties | Where-Object { $_.Value -like '*Sticky Reminders.exe*' } | ForEach-Object { $_.Name })
     Say "1.0.2 start-with-Windows entries: $($names -join ', ')"
@@ -242,13 +341,14 @@ Stage 'The new version, measured' {
   Say "web view profile kept in %LOCALAPPDATA%\com.stickyreminders.app: $(MB (DirSize (Join-Path $env:LOCALAPPDATA 'com.stickyreminders.app')))"
   if ($p) {
     # Close the window (it hides); after 90 s out of sight the app lets the web view go.
-    [Win.User32]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    Start-Sleep -Seconds 110
-    $p.Refresh()
+    [AppWin]::PostMessage([AppWin]::Find($p.Id), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Start-Sleep -Seconds 2
+    Check ((WinRect $p) -eq '') 'closing the window hides it'
+    Start-Sleep -Seconds 108
     Check (-not $p.HasExited) 'app is still running after its window was closed'
     $u = Usage $p.Id
     Say "2.x idle, window closed for 110 s: $($u.n) processes ($($u.names)); memory $(MB $u.private) private working set, $(MB $u.ws) working set"
-    Soft ($u.n -eq 1) 'web view processes are gone while the window is closed'
+    Check ($u.n -eq 1) 'web view processes are gone while the window is closed'
     Start-Sleep -Seconds 60
     $u2 = Usage $p.Id
     Say ("2.x idle CPU with the window closed: {0:N0} ms of CPU in 60 s ({1:N2}% of one core)" -f ($u2.cpu - $u.cpu), (($u2.cpu - $u.cpu) / 600))
@@ -260,6 +360,56 @@ Stage 'The new version, measured' {
     Check (@(Get-Process -Name 'sticky-reminders').Count -eq 1) 'still a single instance'
     # An MCP add while the window is closed and unloaded pops it back up.
   }
+}
+
+Stage 'Driving the real window with keyboard and mouse' {
+  $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  Say "main screen work area: $($wa.X),$($wa.Y) $($wa.Width)x$($wa.Height)"
+  $p = Get-Process -Name 'sticky-reminders' | Select-Object -First 1
+  if ((WaitWindow $p 15000) -lt 0) { Start-Process $newExe; [void](WaitWindow $p 15000) }
+  Start-Sleep -Seconds 2
+  Soft (WaitRect $p (Expected 'corner')) "window is in the bottom-right corner: $(WinRect $p) (expected $(Expected 'corner'))"
+  Shot $p 'v2-corner'
+  [AppWin]::SetForegroundWindow([AppWin]::Find($p.Id)) | Out-Null; Start-Sleep -Milliseconds 500
+  $r = (WinRect $p) -split '[, x]'; Mouse ([int]$r[0] + 200) ([int]$r[1] + 120) 'click'; Start-Sleep -Milliseconds 400
+  Keys '^2'; Soft (WaitRect $p (Expected 'tall')) "Ctrl+2 tall: $(WinRect $p) (expected $(Expected 'tall'))"
+  Keys '^3'; Soft (WaitRect $p (Expected 'centre')) "Ctrl+3 centre: $(WinRect $p) (expected $(Expected 'centre'))"
+  Keys '^4'; Soft (WaitRect $p (Expected 'full')) "Ctrl+4 full screen: $(WinRect $p) (expected $(Expected 'full'))"
+  Keys '^1'; Soft (WaitRect $p (Expected 'corner')) "Ctrl+1 corner: $(WinRect $p)"
+  Keys 'n'; Keys '!Typed on Windows~'
+  $typed = $false
+  for ($n = 0; $n -lt 20 -and -not $typed; $n++) { $typed = [bool](Tasks | Where-Object { $_.title -eq 'Typed on Windows' -and $_.urgent }); if (-not $typed) { Start-Sleep -Milliseconds 250 } }
+  Soft $typed 'typed a reminder into the window; saved as urgent'
+  Keys '{ESC}'
+  Shot $p 'v2-typed'
+  # Drag the title area to the middle of the screen: the window should snap to the centre size.
+  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 150; $y = [int]$r[1] + 22
+  Mouse $x $y 'down'
+  $tx = $wa.X + [int]($wa.Width * 0.40); $ty = $wa.Y + [int]($wa.Height * 0.45)
+  for ($i = 1; $i -le 20; $i++) { Mouse ($x + ($tx - $x) * $i / 20) ($y + ($ty - $y) * $i / 20); Start-Sleep -Milliseconds 25 }
+  Start-Sleep -Milliseconds 300
+  $during = WinRect $p
+  Mouse $tx $ty 'up'
+  Soft ($during -ne (Expected 'corner')) "dragging by the title moved the window (to $during)"
+  Soft (WaitRect $p (Expected 'centre') 5000) "let go in the middle: snapped to centre: $(WinRect $p) (expected $(Expected 'centre'))"
+  Soft ((Get-Content $file -Raw | ConvertFrom-Json).prefs.mode -eq 'centre') 'size remembered as centre'
+  # Double-click the title: full screen, and back.
+  $r = (WinRect $p) -split '[, x]'; $x = [int]$r[0] + 150; $y = [int]$r[1] + 22
+  Mouse $x $y 'click'; Start-Sleep -Milliseconds 60; Mouse $x $y 'click'
+  Soft (WaitRect $p (Expected 'full')) "double-click on the title: full screen: $(WinRect $p)"
+  Shot $p 'v2-full'
+  Keys '^1'; Soft (WaitRect $p (Expected 'corner')) "back to the corner: $(WinRect $p)"
+  # Esc hides; Ctrl+Alt+R brings it back from anywhere.
+  $r = (WinRect $p) -split '[, x]'; Mouse ([int]$r[0] + 200) ([int]$r[1] + 120) 'click'; Start-Sleep -Milliseconds 300
+  Keys '{ESC}'; Start-Sleep -Milliseconds 500
+  Soft ((WinRect $p) -eq '') 'Esc hid the window'
+  Keys '^%r'
+  Soft ((WaitWindow $p 8000) -ge 0) 'Ctrl+Alt+R (global shortcut) showed it again'
+  Start-Sleep -Seconds 1
+  # Claude adds a reminder while the window is showing: banner at the top.
+  core-add 'Shown with a banner'
+  Start-Sleep -Seconds 3
+  Shot $p 'v2-claude-added'
 }
 
 Stage 'Updating over itself: Setup.exe --updated /S /UPDATE --force-run (app running)' {
@@ -281,7 +431,7 @@ Stage 'Uninstall' {
   Check (-not (Test-Path $newExe)) 'program removed'
   Check (-not (Test-Path "$uninst\Sticky Reminders")) 'uninstall entry removed'
   Check (-not (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'Sticky Reminders') 'start-with-Windows entry removed'
-  Check ((Test-Path $file) -and ((Tasks).Count -eq 4)) 'reminders are kept for a reinstall'
+  Check ((Test-Path $file) -and ((Tasks).Count -ge 4)) "reminders are kept for a reinstall ($((Tasks).Count) of them)"
 }
 
 Say ""

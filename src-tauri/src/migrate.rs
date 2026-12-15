@@ -15,12 +15,13 @@ pub fn keep_v1_copy(file: &Path) {
 /// Browser caches the Electron versions kept in the data folder. This version
 /// stores nothing there except reminders.json and the inbox. Listed by name so
 /// that nothing else can ever be removed.
-const BROWSER_LEFTOVERS: [&str; 34] = [
+const BROWSER_LEFTOVERS: [&str; 38] = [
     "Cache", "Code Cache", "Crashpad", "DIPS", "DIPS-wal", "DIPS-shm", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "Dictionaries",
     "Extension State", "GPUCache", "GPUPersistentCache", "Local Storage", "Session Storage", "Shared Dictionary", "SharedStorage",
     "SharedStorage-wal", "Trust Tokens", "Trust Tokens-journal", "blob_storage", "declarative_performance_observer.db",
     "declarative_performance_observer.db-journal", "Network", "Local State", "Preferences", "lockfile", "WebStorage", "shared_proto_db",
     "VideoDecodeStats", "Service Worker", "Partitions", "DevToolsActivePort", "component_crx_cache",
+    "GrShaderCache", "ShaderCache", "GraphiteDawnCache", ".updaterId",
 ];
 
 pub fn remove_browser_leftovers(data_dir: &Path) -> usize {
