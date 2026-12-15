@@ -36,17 +36,7 @@ npm test
 
 ## Releasing an update
 
-Bump `version` in `package.json`, commit, then push a matching tag:
-
-```bash
-git tag v1.0.3
-```
-
-```bash
-git push origin main v1.0.3
-```
-
-The **Build and publish Windows installer** workflow builds on Windows and publishes the Release (`Sticky-Reminders-Setup-x.y.z.exe` + `latest.yml`), which installed copies pick up through **Check for updates**.
+Bump `version` in `package.json` and push to `main`. The **Build and publish Windows installer** workflow sees that no release exists for that version yet, builds on Windows, and publishes release `vX.Y.Z` (`Sticky-Reminders-Setup-X.Y.Z.exe` + `latest.yml`). Installed copies pick it up through **Check for updates**.
 
 ## Build
 
