@@ -255,6 +255,13 @@ fn create_window(app: &AppHandle) {
         .initialization_script(format!("window.__SR_INIT__={};", first_draw(app)))
         // Only the app's own page may load here.
         .on_navigation(|url| matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost"))
+        // Loaded means drawn (the page draws as its script runs), so the window can be shown.
+        .on_page_load(|w, load| {
+            if load.event() == tauri::webview::PageLoadEvent::Finished && load.url().scheme() != "about" {
+                trace::mark("page loaded");
+                page_is_ready(w.app_handle());
+            }
+        })
         .build();
     trace::mark("window created");
     let w = match built {
@@ -273,6 +280,35 @@ fn create_window(app: &AppHandle) {
         i.creating = false;
         i.last_work_area = None;
     });
+}
+
+/// The page has drawn itself: show the window if someone is waiting for it, and deliver what queued up.
+fn page_is_ready(app: &AppHandle) {
+    let Some((show_now, queued)) = with(app, |i| {
+        (!std::mem::replace(&mut i.page_ready, true)).then(|| {
+            i.hidden_since = Some(Instant::now());
+            (i.show_when_ready.take(), std::mem::take(&mut i.queued))
+        })
+    }) else {
+        return; // already done
+    };
+    if let (Some(focus), Some(w)) = (show_now, window(app)) {
+        present(app, &w, focus);
+    }
+    // Anything that changed while the page was loading.
+    broadcast(app);
+    for (name, payload) in queued {
+        push(app, &name, payload);
+    }
+}
+
+/// Start loading the window without showing it, so that it is ready (or nearly) if it is
+/// asked for in a moment. If nobody asks, it is unloaded again like any hidden window.
+fn prewarm(app: &AppHandle) {
+    if window(app).is_none() && !with(app, |i| std::mem::replace(&mut i.creating, true)) {
+        let app = app.clone();
+        thread::spawn(move || create_window(&app));
+    }
 }
 
 /// Bring the window to the user. Creates it first if it has been unloaded.
@@ -793,6 +829,10 @@ fn create_tray(app: &AppHandle) {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
         .on_tray_icon_event(|tray, e| {
+            // The pointer reaching the icon usually means a click is coming: get the window ready.
+            if matches!(e, TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. }) {
+                prewarm(tray.app_handle());
+            }
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
                 let app = tray.app_handle();
                 // Clicking the tray takes focus away first, so "was just in front" counts as in front.
@@ -826,23 +866,12 @@ fn init(app: AppHandle) -> Value {
     first_draw(&app)
 }
 
-/// The page has drawn itself: show the window if someone is waiting for it, and deliver what queued up.
+/// The page says it has drawn itself. Normally `page_is_ready` has already run by now
+/// (the page-loaded event gets there first); this is the belt to that pair of braces.
 #[tauri::command]
 fn ready(app: AppHandle, timing: Option<Value>) {
-    trace::mark(&format!("page drawn {}", timing.unwrap_or_default()));
-    let (show_now, queued) = with(&app, |i| {
-        i.page_ready = true;
-        i.hidden_since = Some(Instant::now());
-        (i.show_when_ready.take(), std::mem::take(&mut i.queued))
-    });
-    if let (Some(focus), Some(w)) = (show_now, window(&app)) {
-        present(&app, &w, focus);
-    }
-    // Anything that changed while the page was loading.
-    broadcast(&app);
-    for (name, payload) in queued {
-        push(&app, &name, payload);
-    }
+    trace::mark(&format!("page says it has drawn {}", timing.unwrap_or_default()));
+    page_is_ready(&app);
 }
 
 #[tauri::command(rename = "act")]
