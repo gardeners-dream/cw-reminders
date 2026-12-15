@@ -173,7 +173,7 @@ pub fn handle(p: &Paths, msg: &Value) -> Option<Value> {
         "initialize" => reply(id, json!({
             "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "sticky-reminders", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "sticky-reminders", "version": env!("APP_VERSION") },
             "instructions": INSTRUCTIONS
         })),
         "ping" => reply(id, json!({})),

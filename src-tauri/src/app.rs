@@ -11,7 +11,7 @@
 use crate::core::{self, Paths, State, Task};
 use crate::layout::{self, Rect};
 use crate::update::{self, Manifest};
-use crate::{claude, migrate, platform};
+use crate::{claude, migrate, platform, trace};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -24,8 +24,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 
 const WINDOW: &str = "main";
 const TRAY: &str = "main";
-/// A hidden window is closed completely after this long, freeing the web view's memory.
-const UNLOAD_AFTER: Duration = Duration::from_secs(90);
+/// A hidden window is closed completely after this many seconds, freeing the web view's
+/// memory (`prefs.unloadAfterSeconds` overrides it; 0 keeps the window loaded for good).
+const UNLOAD_AFTER_SECS: i64 = 300;
 /// Events the page must not miss; they wait for it if it is still loading.
 const QUEUED: [&str; 4] = ["nudge", "focus-new", "open-settings", "ask"];
 
@@ -197,9 +198,8 @@ fn snap_after_drag(app: &AppHandle) {
 
 /// The window moved. If that was the user dragging it, wait for them to let go, then snap.
 fn on_moved(app: &AppHandle) {
-    // On Windows only a move with a mouse button held is a drag; restoring or
-    // keyboard-snapping the window also "moves" it and must not trigger a snap.
-    if platform::mouse_buttons_up() == Some(true) {
+    // Where we can see the mouse buttons (Windows), `start_drag` follows the drag itself.
+    if platform::mouse_buttons_up().is_some() {
         return;
     }
     let start = with(app, |i| {
@@ -219,11 +219,7 @@ fn on_moved(app: &AppHandle) {
             with(&app, |i| i.watching_move = false);
             return; // cancelled
         };
-        let finished = match platform::mouse_buttons_up() {
-            Some(up) => up && still_for > Duration::from_millis(80),
-            None => still_for > Duration::from_millis(400),
-        };
-        if finished {
+        if still_for > Duration::from_millis(400) {
             with(&app, |i| {
                 i.watching_move = false;
                 i.moved_at = None;
@@ -249,6 +245,7 @@ fn create_window(app: &AppHandle) {
         // Only the app's own page may load here.
         .on_navigation(|url| matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost"))
         .build();
+    trace::mark("window created");
     let w = match built {
         Ok(w) => w,
         Err(e) => {
@@ -301,6 +298,14 @@ fn present(app: &AppHandle, w: &WebviewWindow, focus: bool) {
     } else {
         platform::show_inactive(w);
     }
+    trace::mark("window shown");
+    // Now that it is on screen its exact frame is known; nudge it if the first placement was a pixel out.
+    if let (Some(want), Some(now)) = (bounds_for(app, &current_mode(app)), platform::bounds(w)) {
+        let close = |a: i32, b: i32| (a - b).abs() <= 16;
+        if now != want && close(now.x, want.x) && close(now.y, want.y) && close(now.w, want.w) && close(now.h, want.h) {
+            place(app, w, want);
+        }
+    }
     with(app, |i| i.hidden_since = None);
     // Briefly sit above everything so a pop-up is actually seen.
     let _ = w.set_always_on_top(true);
@@ -328,11 +333,12 @@ fn is_showing(app: &AppHandle) -> bool {
 /// Close the hidden window for real once it has been out of sight for a while.
 fn unload_if_idle(app: &AppHandle) {
     let due = with(app, |i| {
-        i.page_ready
-            && !i.state.prefs.on("keepLoaded")
+        let after = i.state.prefs.get("unloadAfterSeconds").and_then(Value::as_i64).unwrap_or(UNLOAD_AFTER_SECS);
+        after > 0
+            && i.page_ready
             && i.update.state != "downloading"
             && i.show_when_ready.is_none()
-            && i.hidden_since.is_some_and(|t| t.elapsed() > UNLOAD_AFTER)
+            && i.hidden_since.is_some_and(|t| t.elapsed() > Duration::from_secs(after as u64))
     });
     if !due {
         return;
@@ -799,13 +805,15 @@ fn create_tray(app: &AppHandle) {
 
 #[tauri::command]
 fn init(app: AppHandle) -> Value {
+    trace::mark("page asked for its data");
     let (state, next) = with(&app, |i| (i.state.to_value(), core::next_nudge(&i.state.prefs, core::local(core::now_ms())).map(core::to_ms)));
     json!({ "state": state, "mode": current_mode(&app), "update": update_json(&app), "next": next })
 }
 
 /// The page has drawn itself: show the window if someone is waiting for it, and deliver what queued up.
 #[tauri::command]
-fn ready(app: AppHandle) {
+fn ready(app: AppHandle, timing: Option<Value>) {
+    trace::mark(&format!("page drawn {}", timing.unwrap_or_default()));
     let (show_now, queued) = with(&app, |i| {
         i.page_ready = true;
         i.hidden_since = Some(Instant::now());
@@ -859,13 +867,27 @@ fn update_install(app: AppHandle) {
     install_update(&app, true)
 }
 
-/// The title area was pressed: let the system drag the window.
+/// The title area was pressed: let the system drag the window, and snap it when the user lets go.
 #[tauri::command]
 fn start_drag(app: AppHandle) {
-    if let Some(w) = window(&app) {
-        with(&app, |i| i.ignore_moves_until = Instant::now());
-        let _ = w.start_dragging();
+    let Some(w) = window(&app) else { return };
+    let before = platform::bounds(&w);
+    with(&app, |i| i.ignore_moves_until = Instant::now());
+    let _ = w.start_dragging();
+    if platform::mouse_buttons_up().is_none() {
+        return; // can't see the buttons here: `on_moved` notices when the window stops moving
     }
+    thread::spawn(move || {
+        let t0 = Instant::now();
+        while platform::mouse_buttons_up() == Some(false) && t0.elapsed() < Duration::from_secs(300) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        // With "show window contents while dragging" off, Windows moves the window only now.
+        thread::sleep(Duration::from_millis(150));
+        if platform::bounds(&w) != before && !with(&app, |i| i.animating) {
+            snap_after_drag(&app);
+        }
+    });
 }
 
 /// Double-click on the title: full screen and back.
@@ -905,6 +927,7 @@ fn first_run(state: &mut State) {
 }
 
 fn setup(app: &AppHandle, hidden: bool) {
+    trace::mark("setup");
     let paths = core::paths(core::data_dir());
     let _ = std::fs::create_dir_all(&paths.inbox);
     migrate::keep_v1_copy(&paths.file);
@@ -940,6 +963,7 @@ fn setup(app: &AppHandle, hidden: bool) {
         create_window(app);
     }
     create_tray(app);
+    trace::mark("tray created");
     let _ = app.global_shortcut().on_shortcut("ctrl+alt+r", |app, _, e| {
         if e.state == ShortcutState::Pressed {
             show(app, true, None);

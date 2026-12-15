@@ -77,7 +77,7 @@ now = int(time.time() * 1000)
 t = lambda i, title, **k: dict(dict(id=i, title=title, note='', urgent=False, source='me', color=1, created=now - 5000, done=False, snoozeUntil=None), **k)
 v1 = dict(version=1, tasks=[t('3fa9c1d2', 'Call the bank', note='Today 3pm', urgent=True, source='claude', color=2), t('aa11bb22', 'Book MOT — café', done=True, doneAt=now - 1000),
                              t('cc33dd44', 'Wakes in a moment', snoozeUntil=now + 14000), t('dd44ee55', 'Water the ferns', color=0)],
-          prefs=dict(mode='corner', nudges=False, interval=60, dailyTime='09:00', weekends=True, startHour=8, endHour=17, sound=True, onTop=False, snap=True, welcomed=True, autostart=False))
+          prefs=dict(mode='corner', nudges=False, interval=60, dailyTime='09:00', weekends=True, startHour=8, endHour=17, sound=True, onTop=False, snap=True, welcomed=True, autostart=False, unloadAfterSeconds=60))
 v1_text = json.dumps(v1, indent=2, ensure_ascii=False); open(F, 'w', encoding='utf8').write(v1_text)
 
 env = dict(os.environ, XDG_CONFIG_HOME=cfg, XDG_DATA_HOME=cfg + '/data', XDG_CACHE_HOME=cfg + '/cache', TMPDIR=cfg, STICKY_UPDATE_BASE=f'http://127.0.0.1:{srv.server_port}/releases')
@@ -158,7 +158,7 @@ try:
     hidden_at = time.time()
     before = [p for p in procs() if 'WebKit' in p[1]]
     mem_shown = pss([p[0] for p in procs()])
-    check(wait(lambda: not [p for p in procs() if 'WebKitWebProcess' in p[1]], 110, 1), f'after ~{time.time() - hidden_at:.0f}s hidden the window was unloaded: its web process is gone')
+    check(wait(lambda: not [p for p in procs() if 'WebKitWebProcess' in p[1]], 90, 1), f'after ~{time.time() - hidden_at:.0f}s hidden (set to 60 s for this test) the window was unloaded: its web process is gone')
     time.sleep(1); left = procs(); mem_unloaded = pss([p[0] for p in left])
     print(f'      memory (PSS): {mem_shown:.0f} MB with the window loaded, {mem_unloaded:.0f} MB unloaded ({[p[1] for p in left]})')
     check(app.poll() is None and not wins(False), 'app still running with no window at all')

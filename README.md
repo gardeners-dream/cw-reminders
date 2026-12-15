@@ -26,7 +26,7 @@ Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web 
 
 Reminders are saved in `%APPDATA%\Sticky Reminders\reminders.json` (the same file and format as version 1). Claude's changes are dropped as small files in `inbox\`, and the app applies them within a couple of seconds. That way the app and Claude never write the same file at once, and Claude can still queue changes while the app is closed.
 
-While the window is hidden, the app closes it completely after 90 seconds and idles as a tray icon; it is rebuilt when next needed (a pop-up, the tray, Ctrl+Alt+R, or Claude adding a reminder). To keep it loaded instead, add `"keepLoaded": true` to `prefs` in `reminders.json`.
+Once the window has been hidden for five minutes, the app closes it completely and idles as a tray icon using a few megabytes; the window is rebuilt when next needed (a pop-up, the tray, Ctrl+Alt+R, or Claude adding a reminder), which takes about half a second. `"unloadAfterSeconds"` in `prefs` in `reminders.json` changes the five minutes; `0` keeps the window loaded for good.
 
 ## Develop
 

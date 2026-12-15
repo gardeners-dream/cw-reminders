@@ -8,5 +8,6 @@ fn main() {
     if std::env::args().skip(1).any(|a| a == "--mcp" || a.ends_with("mcp-server.js")) {
         return sticky_reminders::mcp::run();
     }
+    sticky_reminders::trace::mark("started");
     sticky_reminders::run()
 }

@@ -58,6 +58,9 @@ public static class AppWin {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+  // The window as it is drawn: without the invisible border Windows keeps around it for resizing.
+  public static bool Seen(IntPtr h, out RECT r) { return DwmGetWindowAttribute(h, 9, out r, 16) == 0 || GetWindowRect(h, out r); }
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
@@ -80,10 +83,10 @@ public static class AppWin {
 '@
 $Shots = [System.IO.Path]::GetFullPath($Shots); New-Item -ItemType Directory -Force -Path $Shots | Out-Null
 
-# The window's place on screen as "x,y WxH" (empty if it has no visible window).
+# The visible window's place on screen as "x,y WxH" (empty if it has no visible window).
 function WinRect([System.Diagnostics.Process]$p) {
   $r = New-Object 'AppWin+RECT'; $h = [AppWin]::Find($p.Id)
-  if ($h -eq [IntPtr]::Zero -or -not [AppWin]::GetWindowRect($h, [ref]$r)) { return '' }
+  if ($h -eq [IntPtr]::Zero -or -not [AppWin]::Seen($h, [ref]$r)) { return '' }
   "$($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T)"
 }
 # Where each size should be on this machine's main screen (the arithmetic of src-tauri/src/layout.rs at 100% scaling).
@@ -107,7 +110,9 @@ function WaitRect([System.Diagnostics.Process]$p, [string]$want, [int]$ms = 4000
 function Shot([System.Diagnostics.Process]$p, [string]$name) {
   try {
     $r = New-Object 'AppWin+RECT'
-    if (-not [AppWin]::GetWindowRect([AppWin]::Find($p.Id), [ref]$r)) { throw 'no window' }
+    if (-not [AppWin]::Seen([AppWin]::Find($p.Id), [ref]$r)) { throw 'no window' }
+    # a little of the desktop around it too, so stray borders would show
+    $r.L -= 10; $r.T -= 10; $r.R += 10; $r.B += 10
     $w = $r.R - $r.L; $h = $r.B - $r.T
     $bmp = New-Object System.Drawing.Bitmap $w, $h; $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size); $g.Dispose()
@@ -150,6 +155,7 @@ function Usage([int]$root) {
     n = $ps.Count; names = (($ps | Group-Object Name | ForEach-Object { "$($_.Count)x $($_.Name)" }) -join ', ')
     private = $private; ws = ($ps | Measure-Object WorkingSet64 -Sum).Sum
     cpu = ($ps | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum
+    own = ($ps | Where-Object { $_.Id -eq $root } | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum
   }
 }
 function WaitWindow([System.Diagnostics.Process]$p, [int]$timeoutMs = 40000) {
@@ -170,11 +176,14 @@ function DirSize([string]$dir) { (Get-ChildItem $dir -Recurse -File -Force -Erro
 # Start the app a few times and time how long its window takes to appear; leave the last one running.
 function Measure-App([string]$label, [string]$exe, [string]$procName) {
   $times = @(); $p = $null
+  $trace = Join-Path $env:TEMP 'sticky-trace.txt'
   for ($i = 0; $i -lt 6; $i++) {
     StopAll $procName
+    Remove-Item $trace -ErrorAction SilentlyContinue; $env:STICKY_TRACE = $trace
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($exe)
     $w = WaitWindow $p
+    $env:STICKY_TRACE = ''
     if ($w -lt 0) { Say "note  ${label}: no window appeared on run $i"; continue }
     $times += [int]$sw.ElapsedMilliseconds
   }
@@ -182,13 +191,16 @@ function Measure-App([string]$label, [string]$exe, [string]$procName) {
   $warm = @($times | Select-Object -Skip 1 | Sort-Object)
   $median = if ($warm.Count) { $warm[[int][math]::Floor(($warm.Count - 1) / 2)] } else { $times[0] }
   Say "$label start to window: first $($times[0]) ms, then $($warm -join ', ') ms (median $median ms)"
+  if (Test-Path $trace) { Start-Sleep -Milliseconds 300; Say "$label where the time went (ms since the program started): $(((Get-Content $trace) | ForEach-Object { $_.Trim() }) -join ' | ')" }
   # Both versions look for updates a minute after starting; measure once that is out of the way.
   Start-Sleep -Seconds 90
   $a = Usage $p.Id
   Start-Sleep -Seconds 60
   $b = Usage $p.Id
+  Start-Sleep -Seconds 60
+  $c = Usage $p.Id
   Say "$label idle, window showing: $($b.n) processes ($($b.names)); memory $(MB $b.private) private working set, $(MB $b.ws) working set"
-  Say ("$label idle CPU, window showing: {0:N0} ms of CPU in 60 s ({1:N2}% of one core)" -f ($b.cpu - $a.cpu), (($b.cpu - $a.cpu) / 600))
+  Say ("$label idle CPU, window showing: {0:N0} ms of CPU in one minute, {1:N0} ms in the next ({2:N2}% of one core; the main process used {3:N0} ms of the {4:N0})" -f ($b.cpu - $a.cpu), ($c.cpu - $b.cpu), (($c.cpu - $a.cpu) / 1200), ($c.own - $a.own), ($c.cpu - $a.cpu))
   $p
 }
 function Tasks { (Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json).tasks }
@@ -216,7 +228,7 @@ Stage 'Reminders as version 1.0.2 left them' {
       [ordered]@{ id = 'aa11bb22'; title = "Book MOT `u{2014} caf`u{e9}"; note = ''; urgent = $false; source = 'me'; color = 0; created = 1797246000001; done = $true; snoozeUntil = $null; doneAt = 1797249600000 },
       [ordered]@{ id = 'cc33dd44'; title = 'Back in 2040'; note = ''; urgent = $false; source = 'me'; color = 3; created = 1797246000002; done = $false; snoozeUntil = 2208988800000 }
     )
-    prefs = [ordered]@{ mode = 'corner'; nudges = $false; interval = 60; dailyTime = '09:00'; weekends = $false; startHour = 8; endHour = 17; sound = $false; onTop = $false; snap = $true; welcomed = $true }
+    prefs = [ordered]@{ mode = 'corner'; nudges = $false; interval = 60; dailyTime = '09:00'; weekends = $false; startHour = 8; endHour = 17; sound = $false; onTop = $false; snap = $true; welcomed = $true; unloadAfterSeconds = 60 }
   }
   [System.IO.File]::WriteAllText($file, ($seed | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   Say "seeded $file with $((Tasks).Count) reminders"
@@ -344,10 +356,10 @@ Stage 'The new version, measured' {
     [AppWin]::PostMessage([AppWin]::Find($p.Id), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Seconds 2
     Check ((WinRect $p) -eq '') 'closing the window hides it'
-    Start-Sleep -Seconds 108
+    Start-Sleep -Seconds 78
     Check (-not $p.HasExited) 'app is still running after its window was closed'
     $u = Usage $p.Id
-    Say "2.x idle, window closed for 110 s: $($u.n) processes ($($u.names)); memory $(MB $u.private) private working set, $(MB $u.ws) working set"
+    Say "2.x idle, window closed for 80 s (unloads after 60 s in this test; 5 minutes normally): $($u.n) processes ($($u.names)); memory $(MB $u.private) private working set, $(MB $u.ws) working set"
     Check ($u.n -eq 1) 'web view processes are gone while the window is closed'
     Start-Sleep -Seconds 60
     $u2 = Usage $p.Id
@@ -358,8 +370,18 @@ Stage 'The new version, measured' {
     $w = WaitWindow $p 30000
     Check ($w -ge 0) "window came back after being unloaded (in $([int]$sw.ElapsedMilliseconds) ms)"
     Check (@(Get-Process -Name 'sticky-reminders').Count -eq 1) 'still a single instance'
-    # An MCP add while the window is closed and unloaded pops it back up.
   }
+}
+
+Stage 'Experiment: the web view told to skip its background chores' {
+  # WebView2 reads extra switches from this variable. If they help, they can be built into the app.
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings'
+  try {
+    $p = Measure-App '2.x with quiet web view' $newExe 'sticky-reminders'
+    if ($p) { Shot $p 'v2-quiet' }
+  } finally { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '' }
+  StopAll 'sticky-reminders'
+  Start-Process $newExe
 }
 
 Stage 'Driving the real window with keyboard and mouse' {
@@ -427,7 +449,8 @@ Stage 'Updating over itself: Setup.exe --updated /S /UPDATE --force-run (app run
 
 Stage 'Uninstall' {
   Run (Join-Path $newDir 'uninstall.exe') @('/S') | Out-Null
-  for ($n = 0; $n -lt 60 -and (Test-Path $newExe); $n++) { Start-Sleep -Milliseconds 500 }
+  for ($n = 0; $n -lt 80 -and ((Test-Path $newExe) -or (Test-Path "$uninst\Sticky Reminders")); $n++) { Start-Sleep -Milliseconds 500 }
+  Start-Sleep -Seconds 2
   Check (-not (Test-Path $newExe)) 'program removed'
   Check (-not (Test-Path "$uninst\Sticky Reminders")) 'uninstall entry removed'
   Check (-not (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'Sticky Reminders') 'start-with-Windows entry removed'

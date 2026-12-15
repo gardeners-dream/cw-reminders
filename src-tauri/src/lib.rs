@@ -7,6 +7,7 @@ pub mod core;
 pub mod layout;
 pub mod mcp;
 pub mod migrate;
+pub mod trace;
 pub mod update;
 
 mod app;

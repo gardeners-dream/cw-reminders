@@ -75,7 +75,7 @@ fn agent(whole_request: Option<Duration>) -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(60)))
-        .user_agent(concat!("sticky-reminders/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("sticky-reminders/", env!("APP_VERSION")))
         .build()
         .new_agent()
 }
@@ -218,7 +218,7 @@ mod tests {
 
         let base = serve(installer.clone(), yml(&sha));
         let m = fetch_manifest(&base).unwrap();
-        assert!(m.version == "9.9.9" && is_newer(&m.version, env!("CARGO_PKG_VERSION")));
+        assert!(m.version == "9.9.9" && is_newer(&m.version, env!("APP_VERSION")));
         let mut seen = vec![];
         let file = download(&base, &m, &dir, |p| seen.push(p)).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), installer);

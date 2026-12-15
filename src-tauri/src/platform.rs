@@ -16,18 +16,54 @@ pub fn mouse_buttons_up() -> Option<bool> {
     None
 }
 
-pub fn bounds(w: &WebviewWindow) -> Option<Rect> {
-    let (p, s) = (w.outer_position().ok()?, w.outer_size().ok()?);
-    Some(Rect { x: p.x, y: p.y, w: s.width as i32, h: s.height as i32 })
+/// The invisible border Windows keeps around a resizable window for grabbing its
+/// edges: (left, top, right, bottom) in pixels. The window's rectangle includes it;
+/// what the user sees does not. Zero on other systems.
+#[cfg(windows)]
+fn frame_insets(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible, SM_CXPADDEDBORDER, SM_CXSIZEFRAME};
+    unsafe {
+        // Ask the compositor what is actually drawn, when it can tell us...
+        if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+            let (mut seen, mut whole) = (std::mem::zeroed::<RECT>(), std::mem::zeroed::<RECT>());
+            let ok = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut seen as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32) == 0
+                && GetWindowRect(hwnd, &mut whole) != 0;
+            let i = (seen.left - whole.left, seen.top - whole.top, whole.right - seen.right, whole.bottom - seen.bottom);
+            if ok && [i.0, i.1, i.2, i.3].iter().all(|v| (0..=64).contains(v)) {
+                return i;
+            }
+        }
+        // ...otherwise (the window isn't on screen yet) work it out the way Windows does.
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let b = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (b, 0, b, b)
+    }
 }
 
-/// Move and resize in one step, so an animation frame never shows a half-applied change.
+/// Where the window is, as the user sees it.
+pub fn bounds(w: &WebviewWindow) -> Option<Rect> {
+    let (p, s) = (w.outer_position().ok()?, w.outer_size().ok()?);
+    let r = Rect { x: p.x, y: p.y, w: s.width as i32, h: s.height as i32 };
+    #[cfg(windows)]
+    if let Ok(h) = w.hwnd() {
+        let (l, t, rt, b) = frame_insets(h.0 as _);
+        return Some(Rect { x: r.x + l, y: r.y + t, w: r.w - l - rt, h: r.h - t - b });
+    }
+    Some(r)
+}
+
+/// Put the visible window exactly at `r`, moving and resizing in one step so an
+/// animation frame never shows a half-applied change.
 pub fn set_bounds(w: &WebviewWindow, r: Rect) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
         if let Ok(h) = w.hwnd() {
-            if unsafe { SetWindowPos(h.0 as _, std::ptr::null_mut(), r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE) } != 0 {
+            let (l, t, rt, b) = frame_insets(h.0 as _);
+            if unsafe { SetWindowPos(h.0 as _, std::ptr::null_mut(), r.x - l, r.y - t, r.w + l + rt, r.h + t + b, SWP_NOZORDER | SWP_NOACTIVATE) } != 0 {
                 return;
             }
         }

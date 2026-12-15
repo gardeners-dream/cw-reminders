@@ -50,7 +50,7 @@ jobs:
         run: gh release download v1.0.2 --repo "$GITHUB_REPOSITORY" --pattern 'Sticky-Reminders-Setup-1.0.2.exe' --dir old || echo "::warning::Could not download 1.0.2; the update-from-1.0.2 check will be skipped"
       - name: Install, update from 1.0.2, measure, uninstall
         shell: pwsh
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: |
           $old = if (Test-Path old/Sticky-Reminders-Setup-1.0.2.exe) { (Resolve-Path old/Sticky-Reminders-Setup-1.0.2.exe).Path } else { '' }
           ./scripts/windows-check.ps1 -Installer (Resolve-Path $env:INSTALLER).Path -OldInstaller $old -Report windows-check.txt -Shots shots
@@ -75,6 +75,9 @@ jobs:
       - name: Screenshot v2-claude-added (attached as text, so it can be read without downloading the artifact)
         if: always()
         run: node scripts/ci-annotate.js "Screenshot v2-claude-added" shots/v2-claude-added.jpg --base64
+      - name: Screenshot v2-quiet (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-quiet" shots/v2-quiet.jpg --base64
       - uses: actions/upload-artifact@v4
         if: always()
         with:

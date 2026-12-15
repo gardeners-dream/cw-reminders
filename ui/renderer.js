@@ -6,7 +6,7 @@ const handlers = {};
 window.__sr = (name, data) => handlers[name]?.(data);
 const api = {
   init: () => call('init'),
-  ready: () => call('ready'),
+  ready: timing => call('ready', { timing }),
   act: op => call('act', { op }),
   setMode: mode => call('set_mode', { mode }),
   hide: () => call('hide'),
@@ -337,12 +337,15 @@ api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime()
 api.on('ask', q => banner(q.text, { label: q.label, fn: () => call(q.action) }, true));
 setInterval(() => { if (!dragging && !editing && !menu) render(); }, 60000); // keep "next nudge" fresh
 
+const t0 = performance.now();
 api.init().then(i => {
+  const t1 = performance.now();
   state = i.state; mode = i.mode; upd = i.update; nextAt = i.next;
   render();
   if (['available', 'ready'].includes(upd.state)) showUpdate(upd);
   // Drawn (and the title font is in): tell the app, which shows the window and sends anything
   // that was waiting. Not requestAnimationFrame: a window that isn't shown yet never gets a frame.
-  Promise.race([document.fonts.load('700 30px Caveat'), new Promise(r => setTimeout(r, 250))]).finally(() => api.ready());
+  Promise.race([document.fonts.load('700 30px Caveat'), new Promise(r => setTimeout(r, 250))])
+    .finally(() => api.ready({ scriptAt: Math.round(t0), dataAfter: Math.round(t1 - t0), drawnAfter: Math.round(performance.now() - t1) }));
 });
 }
