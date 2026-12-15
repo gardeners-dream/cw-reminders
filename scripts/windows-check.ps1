@@ -350,7 +350,10 @@ Stage 'After a minute: leftovers of 1.x tidied, reminders untouched' {
 Stage 'The new version, measured' {
   Say "new installed size: $(MB (DirSize $newDir)) ($((Get-ChildItem $newDir -File | ForEach-Object { "$($_.Name) $(MB $_.Length)" }) -join ', '))"
   $p = Measure-App '2.x' $newExe 'sticky-reminders'
-  Say "web view profile kept in %LOCALAPPDATA%\com.stickyreminders.app: $(MB (DirSize (Join-Path $env:LOCALAPPDATA 'com.stickyreminders.app')))"
+  $profile = Join-Path $env:LOCALAPPDATA 'com.stickyreminders.app\EBWebView'
+  $big = Get-ChildItem $profile -Recurse -File -Force -ErrorAction SilentlyContinue | Group-Object { $_.FullName.Substring($profile.Length + 1).Split('\')[0..1] -join '\' } |
+    ForEach-Object { [pscustomobject]@{ n = $_.Name; s = ($_.Group | Measure-Object Length -Sum).Sum } } | Sort-Object s -Descending | Select-Object -First 6
+  Say "web view profile kept in %LOCALAPPDATA%\com.stickyreminders.app: $(MB (DirSize (Join-Path $env:LOCALAPPDATA 'com.stickyreminders.app'))) (largest: $(($big | ForEach-Object { "$($_.n) $(MB $_.s)" }) -join ', '))"
   if ($p) {
     # Close the window (it hides); after 90 s out of sight the app lets the web view go.
     [AppWin]::PostMessage([AppWin]::Find($p.Id), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
