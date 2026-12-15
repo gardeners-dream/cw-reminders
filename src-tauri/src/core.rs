@@ -96,8 +96,15 @@ pub fn text(v: Option<&Value>) -> String {
     }
 }
 
+/// Shorten to `max` UTF-16 units (how the 1.x versions counted), never splitting a character.
 fn clip(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+    let mut used = 0;
+    s.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= max
+        })
+        .collect()
 }
 
 /* ---------- a reminder ---------- */
@@ -348,7 +355,7 @@ pub fn local(ms: i64) -> NaiveDateTime {
 pub fn to_ms(t: NaiveDateTime) -> i64 {
     match Local.from_local_datetime(&t) {
         chrono::LocalResult::Single(d) => d.timestamp_millis(),
-        chrono::LocalResult::Ambiguous(d, _) => d.timestamp_millis(),
+        chrono::LocalResult::Ambiguous(a, b) => a.timestamp_millis().min(b.timestamp_millis()),
         chrono::LocalResult::None => Local
             .from_local_datetime(&(t + Duration::hours(1)))
             .earliest()
