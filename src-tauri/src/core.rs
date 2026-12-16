@@ -810,10 +810,6 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
             if let Some(old) = state.tasks.iter().find(|t| t.id() == task.id()) {
                 return Ok(Some(old.clone())); // replayed op
             }
-            // Check the day before anything is changed.
-            if let Some(v) = spec.get("day") {
-                resolve_day(v, &state.prefs, now)?;
-            }
             let t = &mut state.tasks;
             let at = if op.get("position").and_then(Value::as_str) == Some("top") {
                 t.iter().position(Task::is_active).unwrap_or(0)
@@ -821,7 +817,11 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                 t.iter().rposition(Task::is_active).map_or(0, |i| i + 1)
             };
             t.insert(at, task);
-            file_under(state, at, &spec, now)?;
+            if let Err(e) = file_under(state, at, &spec, now) {
+                // A day or section that makes no sense: nothing is added.
+                state.tasks.remove(at);
+                return Err(e);
+            }
             Ok(Some(state.tasks[at].clone()))
         }
         "complete" => {

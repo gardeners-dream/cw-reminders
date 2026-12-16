@@ -570,6 +570,10 @@ fn custom_sections() {
     assert_eq!(names(&s), ["To do", "Home", "Garden show", "Office", "Errands"]);
     assert_eq!(t.section(), s.prefs.sections()[4].id);
 
+    let n = s.tasks.len();
+    assert!(apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Nowhere", "section": "   " } }), now).is_err());
+    assert_eq!(s.tasks.len(), n, "a section with no name adds nothing");
+
     // Rename, move, fold away.
     sec(&mut s, json!({ "op": "section", "action": "rename", "id": "Errands", "name": "Out and about" })).unwrap();
     assert!(sec(&mut s, json!({ "op": "section", "action": "rename", "id": "Office", "name": "HOME" })).unwrap_err().contains("already"));
