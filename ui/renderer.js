@@ -21,6 +21,7 @@ const api = {
   pause: until => call('pause', { until }),
   preview: text => call('parse_preview', { text }),
   updateLater: () => call('update_later'),
+  fitHeight: height => call('fit_height', { height }),
   on: (name, fn) => { handlers[name] = fn; }
 };
 const $ = id => document.getElementById(id);
@@ -585,7 +586,7 @@ function fillSettings() {
   $('sStart').value = String(p.startHour ?? 8); $('sEnd').value = String(p.endHour ?? 17);
   $('fDaily').hidden = $('sInt').value !== 'daily';
   $('fHours').hidden = ['daily', 'off'].includes($('sInt').value);
-  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false; $('sTaskbar').checked = !!p.taskbar;
+  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false; $('sTaskbar').checked = !!p.taskbar; $('sGrow').checked = p.autoGrow !== false;
   $('sVer').textContent = 'Sticky Reminders ' + (upd.current || '');
   $('sLayout').value = layout();
   $('sLayoutHint').textContent = { list: 'Everything in one list, in the order you drag it into.', days: 'Today first, then tomorrow and the days after. Drag a note to another day, or type “thursday” after it. The count is what is left for today.', custom: 'Your own headings. Use the ⋯ on a heading to rename, move or delete it, and drag notes between them.' }[layout()];
@@ -598,7 +599,7 @@ $('sInt').addEventListener('change', e => { const v = e.target.value; setPref(v 
 $('sDaily').addEventListener('change', e => { if (e.target.value) setPref({ dailyTime: e.target.value }); });
 $('sStart').addEventListener('change', e => { const v = +e.target.value; setPref({ startHour: v, endHour: Math.max(v, +$('sEnd').value) }); });
 $('sEnd').addEventListener('change', e => { const v = +e.target.value; setPref({ endHour: v, startHour: Math.min(v, +$('sStart').value) }); });
-[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sTaskbar', 'taskbar'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
+[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sTaskbar', 'taskbar'], ['sGrow', 'autoGrow'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
 $('sLayout').addEventListener('change', e => setPref({ layout: e.target.value }));
 $('sDone').onclick = closeSettings;
 $('sUpd').onclick = () => { closeSettings(); api.checkUpdates(); };
@@ -607,7 +608,29 @@ api.on('open-settings', openSettings);
 /* from the main process */
 // (A section being renamed is left alone too, once its box is on screen.)
 api.on('state', s => { state = s; if (!dragging && !editing && !(editingSec && $('secEdit'))) render(); if (!$('settings').hidden) fillSettings(); });
-api.on('mode', m => { mode = m; render(); });
+api.on('mode', m => { mode = m; lastFit = 0; render(); });
+
+/* In the corner the window grows with the list (up to half the screen; the app sets the limits):
+   tell it how tall the page would be with nothing scrolled away. */
+let lastFit = 0, fitQueued = false;
+function fit() {
+  if (fitQueued) return; fitQueued = true;
+  requestAnimationFrame(() => {
+    fitQueued = false;
+    if (mode !== 'corner' || !$('settings').hidden) return;
+    // The lowest visible part of the list (hidden sections have no box), wherever it is scrolled.
+    const top = body.getBoundingClientRect().top, pad = parseFloat(getComputedStyle(body).paddingBottom) || 0;
+    const bottom = Math.max(top, ...[...body.children].map(k => k.getBoundingClientRect()).filter(r => r.height > 0).map(r => r.bottom));
+    const content = bottom - top + body.scrollTop + pad;
+    const want = Math.ceil(document.documentElement.clientHeight - body.clientHeight + content);
+    if (Math.abs(want - lastFit) < 4) return;
+    lastFit = want; api.fitHeight(want);
+  });
+}
+new ResizeObserver(fit).observe(body);
+new MutationObserver(fit).observe(body, { childList: true, subtree: true });
+new MutationObserver(fit).observe($('banner'), { attributes: true });
+new MutationObserver(fit).observe($('settings'), { attributes: true });
 api.on('focus-new', focusNew);
 api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime(); });
 api.on('ask', q => banner(q.text, { label: q.label, fn: () => call(q.action) }, true));

@@ -236,6 +236,10 @@ impl Prefs {
     pub fn snap(&self) -> bool {
         self.on("snap")
     }
+    /// On unless switched off: the corner window grows with the list, up to half the screen.
+    pub fn auto_grow(&self) -> bool {
+        self.0.get("autoGrow") != Some(&Value::Bool(false))
+    }
     /// Off unless switched on: by default the app lives in the tray only, with no taskbar button.
     pub fn taskbar(&self) -> bool {
         self.on("taskbar")

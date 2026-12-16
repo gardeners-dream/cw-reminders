@@ -16,6 +16,7 @@ A small Windows desktop app for reminders that pop up on a schedule, in a sticky
   - The corner view stays short: by day it shows today's notes only, with one line for how many are on later days; with sections it shows thin headings for the sections that have something in them.
 - **Colours:** a new note takes the paper colour least used on the board (on a tie, the next one round). Right-click a note to pick another.
 - **Search** with Ctrl+F.
+- **Small window grows with your list:** in the corner, the window grows upwards as notes are added (up to half the screen, then it scrolls) and shrinks back as they go. Settings → "Small window grows with your list" turns it off.
 - It lives in the tray only, with no taskbar button (Settings → "Show on the taskbar too" adds one). The number of open reminders shows as a small red badge on the tray icon (and on the taskbar button, if shown), in the window's title and in the tray tooltip.
 - Completed reminders are cleared a week after they were ticked (switch off in Settings).
 - **Updates:** checked every four hours. A waiting update puts a red dot on the ⋯ button, leads its menu ("Install version X", then "Restart to update"), shows in the tray menu and comes back as a banner after other messages until you install it or press **Later** (which hides the banner until tomorrow). **Check for updates** is in the ⋯ menu and the tray.

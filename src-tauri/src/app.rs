@@ -62,6 +62,8 @@ struct Inner {
     hidden_since: Option<Instant>,
     last_blur: Option<Instant>,
     last_work_area: Option<(Rect, f64)>,
+    /// The height (CSS px) the page's content asks for in the corner, so the window can grow.
+    fit_height: Option<f64>,
     // moving
     anim: u64,
     animating: bool,
@@ -133,7 +135,34 @@ fn work_area(app: &AppHandle) -> Option<(Rect, f64)> {
 }
 
 fn bounds_for(app: &AppHandle, mode: &str) -> Option<Rect> {
-    work_area(app).map(|(wa, scale)| layout::bounds_for(mode, wa, scale))
+    let (wa, scale) = work_area(app)?;
+    let b = layout::bounds_for(mode, wa, scale);
+    let fit = with(app, |i| i.fit_height.filter(|_| i.state.prefs.auto_grow()));
+    Some(match fit {
+        Some(want) if mode == "corner" => layout::corner_fit(b, wa, scale, want),
+        _ => b,
+    })
+}
+
+/// The page says how tall its content is; in the corner, grow or shrink to it.
+#[tauri::command]
+fn fit_height(app: AppHandle, height: f64) {
+    if !height.is_finite() || height <= 0.0 {
+        return;
+    }
+    with(&app, |i| i.fit_height = Some(height));
+    if current_mode(&app) != "corner" || with(&app, |i| !i.state.prefs.auto_grow()) {
+        return;
+    }
+    let Some(w) = window(&app) else { return };
+    if w.is_maximized().unwrap_or(false) {
+        return;
+    }
+    if let (Some(want), Some(now)) = (bounds_for(&app, "corner"), platform::bounds(&w)) {
+        if want != now {
+            if w.is_visible().unwrap_or(false) { animate_to(&app, &w, want) } else { place(&app, &w, want) }
+        }
+    }
 }
 
 fn place(app: &AppHandle, w: &WebviewWindow, r: Rect) {
@@ -495,6 +524,11 @@ fn act(app: &AppHandle, op: &Value, user: bool) -> Value {
 fn apply_prefs(app: &AppHandle, changed: &Value) {
     if let Some(w) = window(app) {
         let _ = w.set_always_on_top(with(app, |i| i.state.prefs.on_top()));
+        if changed.get("autoGrow").is_some() && current_mode(app) == "corner" {
+            if let Some(b) = bounds_for(app, "corner") {
+                animate_to(app, &w, b);
+            }
+        }
         if changed.get("taskbar").is_some() {
             let _ = w.set_skip_taskbar(!with(app, |i| i.state.prefs.taskbar()));
             show_count(app);
@@ -517,13 +551,16 @@ fn drain_inbox(app: &AppHandle) {
         return;
     }
     let now = core::now_ms();
-    let (changed, added) = with(app, |i| {
-        let (mut changed, mut added) = (false, vec![]);
+    let (changed, added, prefs) = with(app, |i| {
+        let (mut changed, mut added, mut prefs) = (false, vec![], vec![]);
         for (_, op) in &items {
             let Some(op) = op else { continue };
             match core::apply_op(&mut i.state, op, now) {
                 Ok(t) => {
                     changed = true;
+                    if op["op"] == "prefs" {
+                        prefs.push(op["prefs"].clone());
+                    }
                     if let Some(t) = t.filter(|t| op["op"] == "add" && t.snooze_until().is_none()) {
                         added.push(t.title().to_string());
                     }
@@ -531,10 +568,13 @@ fn drain_inbox(app: &AppHandle) {
                 Err(e) => eprintln!("inbox op skipped: {e}"),
             }
         }
-        (changed, added)
+        (changed, added, prefs)
     });
     if changed {
         persist(app);
+    }
+    for p in &prefs {
+        apply_prefs(app, p);
     }
     // Only now that the changes are saved do the inbox files go.
     for (file, _) in &items {
@@ -1095,6 +1135,7 @@ fn setup(app: &AppHandle, hidden: bool) {
         hidden_since: None,
         last_blur: None,
         last_work_area: None,
+        fit_height: None,
         anim: 0,
         animating: false,
         ignore_moves_until: now,
@@ -1169,7 +1210,8 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             init, ready, act_command, set_mode_command, hide_command, next_nudge, autostart, update_check, update_download,
-            update_install, start_drag, toggle_full, open_releases, connect_claude, pause_command, parse_preview, update_later
+            update_install, start_drag, toggle_full, open_releases, connect_claude, pause_command, parse_preview, update_later,
+            fit_height
         ])
         .on_window_event(on_window_event)
         .setup(move |app| {

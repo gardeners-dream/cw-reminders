@@ -35,6 +35,16 @@ pub fn bounds_for(mode: &str, wa: Rect, scale: f64) -> Rect {
     }
 }
 
+/// The corner window grown or shrunk to `want` (the height its content asks for, in CSS
+/// pixels), anchored to the bottom-right: never shorter than 220, never taller than half the
+/// work area. Width and the right/bottom edges stay where `corner` puts them.
+pub fn corner_fit(corner: Rect, wa: Rect, scale: f64, want: f64) -> Rect {
+    let min = (220.0 * scale).round() as i32;
+    let max = (wa.h / 2).max(min);
+    let h = ((want * scale).round() as i32).clamp(min, max);
+    Rect { y: corner.y + corner.h - h, h, ..corner }
+}
+
 /// After the user drags the window, the preset nearest to where they left it.
 pub fn snap_mode(b: Rect, wa: Rect, scale: f64, current: &str) -> &'static str {
     let px = |v: f64| (v * scale).round() as i32;
@@ -90,6 +100,18 @@ mod tests {
         assert_eq!(snap_mode(at(400, 0), WA, 1.0, "corner"), "full");
         assert_eq!(snap_mode(at(2500, 300), WA, 1.0, "centre"), "centre"); // other screen: back home
         assert_eq!(snap_mode(at(-900, 300), WA, 1.0, "tall"), "tall");
+    }
+
+    #[test]
+    fn corner_grows_with_content() {
+        let c = bounds_for("corner", WA, 1.0);
+        let fit = |want| corner_fit(c, WA, 1.0, want);
+        assert_eq!(fit(150.0), Rect { y: c.y + c.h - 220, h: 220, ..c }); // compact floor
+        assert_eq!(fit(400.0), Rect { y: c.y + c.h - 400, h: 400, ..c });
+        assert_eq!(fit(5000.0).h, WA.h / 2); // half the screen at most
+        assert_eq!(fit(5000.0).y + fit(5000.0).h, c.y + c.h); // bottom edge fixed
+        let hi = corner_fit(bounds_for("corner", WA, 1.5), WA, 1.5, 300.0);
+        assert_eq!(hi.h, 450);
     }
 
     #[test]

@@ -361,6 +361,37 @@ function fakeApp() {
   assert.strictEqual(await page.evaluate(() => !document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))), true);
   assert.strictEqual(await page.evaluate(() => !document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true }))), true);
 
+  // corner: the page asks the app to grow with the list, and shrink back
+  await page.setViewportSize({ width: 607, height: 341 });
+  await push('mode', 'corner');
+  const fits = async () => { await page.waitForTimeout(150); return (await calls('fit_height')).map(a => a.height); };
+  const fit0 = (await fits()).pop();
+  assert.ok(fit0 > 0, 'asked for a height in the corner');
+  await page.evaluate(() => { const f = window.__fake; for (let k = 0; k < 6; k++) f.state.tasks.unshift({ id: 'grow000' + k, title: 'Extra note ' + k, note: '', urgent: false, source: 'me', color: k % 4, created: 1, done: false, snoozeUntil: null }); f.push('state', f.state); });
+  const grown = (await fits()).pop();
+  {
+    // at the height it asked for, the last note sits fully above the add box, and nothing scrolls
+    await page.setViewportSize({ width: 607, height: grown }); await page.waitForTimeout(100);
+    const g = await page.evaluate(() => { const rows = [...document.querySelectorAll('#body .row')].filter(r => r.getBoundingClientRect().height); const b = document.getElementById('body');
+      return { last: rows.at(-1).getBoundingClientRect().bottom, form: document.getElementById('f').getBoundingClientRect().top, sh: b.scrollHeight, ch: b.clientHeight, html: document.documentElement.clientHeight, win: document.getElementById('win').getBoundingClientRect().height }; });
+    assert.ok(g.last <= g.form && g.sh <= g.ch + 1, 'fits at the asked height: ' + JSON.stringify(g));
+    await page.setViewportSize({ width: 607, height: 341 }); await page.waitForTimeout(100);
+  }
+  assert.ok(grown > fit0 + 200, `taller with more notes: ${fit0} -> ${grown}`);
+  await page.evaluate(() => { const f = window.__fake; f.state.tasks = f.state.tasks.filter(t => !t.id.startsWith('grow')); f.push('state', f.state); });
+  assert.ok(Math.abs((await fits()).pop() - fit0) < 4, 'back to the old height');
+  // the same with a tall window scrolled to the bottom (as the real corner is at half the screen)
+  await page.setViewportSize({ width: 607, height: 540 });
+  await page.evaluate(() => { const f = window.__fake; for (let k = 0; k < 12; k++) f.state.tasks.unshift({ id: 'grow100' + k, title: 'Extra note ' + k, note: '', urgent: false, source: 'me', color: k % 4, created: 1, done: false, snoozeUntil: null }); f.push('state', f.state); });
+  await fits(); await page.evaluate(() => { document.getElementById('body').scrollTop = 1e6; });
+  await page.evaluate(() => { const f = window.__fake; f.state.tasks = f.state.tasks.filter(t => !t.id.startsWith('grow')); f.push('state', f.state); });
+  const after = (await fits()).pop();
+  assert.ok(Math.abs(after - fit0) < 4, `scrolled tall corner shrinks back: ${after} vs ${fit0}`);
+  await page.setViewportSize({ width: 607, height: 341 });
+  const fitCount = (await calls('fit_height')).length;
+  await push('mode', 'tall'); await page.evaluate(() => { const f = window.__fake; f.push('state', f.state); });
+  assert.strictEqual((await fits()).length, fitCount, 'only the corner asks');
+
   // corner-sized window: the right-click menu stays inside it (scrolling if it must)
   await page.setViewportSize({ width: 607, height: 341 });
   await page.evaluate(() => window.__fake.push('state', window.__fake.state));

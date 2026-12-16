@@ -230,7 +230,7 @@ Stage 'Reminders as version 1.0.2 left them' {
       [ordered]@{ id = 'aa11bb22'; title = "Book MOT `u{2014} caf`u{e9}"; note = ''; urgent = $false; source = 'me'; color = 0; created = 1797246000001; done = $true; snoozeUntil = $null; doneAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 3600000 },
       [ordered]@{ id = 'cc33dd44'; title = 'Back in 2040'; note = ''; urgent = $false; source = 'me'; color = 3; created = 1797246000002; done = $false; snoozeUntil = 2208988800000 }
     )
-    prefs = [ordered]@{ mode = 'corner'; nudges = $false; interval = 60; dailyTime = '09:00'; weekends = $false; startHour = 8; endHour = 17; sound = $false; onTop = $false; snap = $true; welcomed = $true; unloadAfterSeconds = 60 }
+    prefs = [ordered]@{ mode = 'corner'; nudges = $false; interval = 60; dailyTime = '09:00'; weekends = $false; startHour = 8; endHour = 17; sound = $false; onTop = $false; snap = $true; welcomed = $true; unloadAfterSeconds = 60; autoGrow = $false }
   }
   [System.IO.File]::WriteAllText($file, ($seed | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   Say "seeded $file with $((Tasks).Count) reminders"

@@ -77,7 +77,7 @@ now = int(time.time() * 1000)
 t = lambda i, title, **k: dict(dict(id=i, title=title, note='', urgent=False, source='me', color=1, created=now - 5000, done=False, snoozeUntil=None), **k)
 v1 = dict(version=1, tasks=[t('3fa9c1d2', 'Call the bank', note='Today 3pm', urgent=True, source='claude', color=2), t('aa11bb22', 'Book MOT — café', done=True, doneAt=now - 1000),
                              t('cc33dd44', 'Wakes in a moment', snoozeUntil=now + 14000), t('dd44ee55', 'Water the ferns', color=0)],
-          prefs=dict(mode='corner', nudges=False, interval=60, dailyTime='09:00', weekends=True, startHour=8, endHour=17, sound=True, onTop=False, snap=True, welcomed=True, autostart=False, unloadAfterSeconds=60))
+          prefs=dict(mode='corner', nudges=False, interval=60, dailyTime='09:00', weekends=True, startHour=8, endHour=17, sound=True, onTop=False, snap=True, welcomed=True, autostart=False, unloadAfterSeconds=60, autoGrow=False))
 v1_text = json.dumps(v1, indent=2, ensure_ascii=False); open(F, 'w', encoding='utf8').write(v1_text)
 
 env = dict(os.environ, XDG_CONFIG_HOME=cfg, XDG_DATA_HOME=cfg + '/data', XDG_CACHE_HOME=cfg + '/cache', TMPDIR=cfg, STICKY_UPDATE_BASE=f'http://127.0.0.1:{srv.server_port}/releases')
@@ -191,6 +191,24 @@ try:
     inbox(dict(op='prefs', prefs=dict(layout='list')))
     check(wait(lambda: state()['prefs'].get('layout') == 'list', 5) and [x['id'] for x in state()['tasks']] == order and all(t_ in state()['tasks'] for t_ in tasks_before), 'back to one list: same order, and the reminders from before are untouched')
     time.sleep(0.3); shot('3j-list-again')
+
+    # the corner grows with the list (bottom-right corner fixed, up to half the screen) and shrinks back
+    open_n = lambda: len([t_ for t_ in state()['tasks'] if not t_['done'] and not t_.get('snoozeUntil')])
+    n_open = open_n()
+    inbox(dict(op='prefs', prefs=dict(autoGrow=True)))
+    grown = lambda: (lambda g: g[0] == 1301 and g[1] + g[3] == 1068 and g[3] != 341 and 220 <= g[3] <= 540)(geom(w))
+    check(wait(grown, 5), f'corner fitted to {n_open} open notes, bottom edge kept: {geom(w)}'); time.sleep(0.6); h0 = geom(w)[3]; shot('3k-corner-fitted')
+    for k in range(8):
+        inbox(dict(op='add', task=dict(title=f'Growing list {k}'))); time.sleep(0.05)
+    wait(lambda: open_n() == n_open + 8, 8)
+    check(wait(lambda: geom(w)[3] == 540 and geom(w)[1] == 528, 6), f'with many notes, half the screen tall: {geom(w)}'); time.sleep(0.4); shot('3l-corner-half')
+    for t_ in [t_ for t_ in state()['tasks'] if t_['title'].startswith('Growing list')]:
+        inbox(dict(op='delete', id=t_['id'])); time.sleep(0.05)
+    wait(lambda: open_n() == n_open, 8)
+    # (the "Claude added" banner may still be showing, a line taller than before)
+    check(wait(lambda: grown() and abs(geom(w)[3] - h0) <= 60, 8), f'shrinks back as notes go: {geom(w)} (was {h0})'); shot('3m-corner-shrunk')
+    inbox(dict(op='prefs', prefs=dict(autoGrow=False)))
+    check(wait(lambda: geom(w) == (1301, 727, 607, 341), 5), f'switched off: the fixed corner again: {geom(w)}')
 
     # window sizes
     click(w, -190, 32); check(wait(lambda: geom(w) == (1301, 12, 607, 1056), 3), f'Tall button: {geom(w)}')
