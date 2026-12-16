@@ -9,13 +9,18 @@ A small Windows desktop app for reminders that pop up on a schedule, in a sticky
 - **Type a time after a reminder** and it's understood: "call the bank at 3pm", "ring Sam tomorrow", "chase the quote in 2 hours", "monday 9am". The reminder waits (snoozed) until then. A small hint under the box shows how it was read; click the hint to keep your words as typed.
 - **Due dates:** "VAT return by friday" (or right-click → Due) shows now and, once overdue, turns red and moves to the top.
 - **Repeating reminders:** "stock report every monday 9am", "timesheet every weekday", "pay rent monthly", or right-click → Repeat. Ticking one off brings it back next time round.
+- **Layout** (⋯ → Layout, or Settings): **One list** as always; **By day**, with Today first, then Tomorrow, the next five days by name and Later; or **Sections** under your own headings. Switching changes nothing about the notes: there is one order, and going back to one list shows it as it was.
+  - *By day:* drag a note onto another day (empty days open up as you drag), or right-click → Day. A note with no day, or whose day has passed, is today's, and so is anything overdue. The count on the tray and in the pop-up is what is left for **today**. In this layout a day typed with no time files the note under that day, in sight ("ring Sam thursday"); with a time ("thursday 3pm") it waits out of sight as before and comes back to Today. Snoozed and repeating notes come back to Today.
+  - *Sections:* starts with one section, "To do", holding everything. **+ Add section**; a heading's ⋯ (or a right-click) renames, moves or deletes it. Deleting a section moves its notes to the first one, and Undo brings it all back.
+  - The **+** on a heading aims the "New reminder" box at that day or section. Alt+↑/↓ moves a note within its section and on into the next.
+  - The corner view stays short: by day it shows today's notes only, with one line for how many are on later days; with sections it shows thin headings for the sections that have something in them.
 - **Colours:** a new note takes the paper colour least used on the board (on a tie, the next one round). Right-click a note to pick another.
 - **Search** with Ctrl+F.
 - It lives in the tray only, with no taskbar button (Settings → "Show on the taskbar too" adds one). The number of open reminders shows as a small red badge on the tray icon (and on the taskbar button, if shown), in the window's title and in the tray tooltip.
 - Completed reminders are cleared a week after they were ticked (switch off in Settings).
 - **Updates:** checked every four hours. A waiting update puts a red dot on the ⋯ button, leads its menu ("Install version X", then "Restart to update"), shows in the tray menu and comes back as a banner after other messages until you install it or press **Later** (which hides the banner until tomorrow). **Check for updates** is in the ⋯ menu and the tray.
 - Starts with Windows and lives in the tray. Ctrl+Alt+R shows it from anywhere.
-- **Claude:** the app's own exe is also an MCP server (`sticky-reminders.exe --mcp`), so nothing else needs installing. Use the tray menu to connect Claude Desktop, or to copy the Claude Code command. Claude can add reminders with a time, a due date or a repeat, in the same plain English ("friday 3pm").
+- **Claude:** the app's own exe is also an MCP server (`sticky-reminders.exe --mcp`), so nothing else needs installing. Use the tray menu to connect Claude Desktop, or to copy the Claude Code command. Claude can add reminders with a time, a due date or a repeat, in the same plain English ("friday 3pm"), file them under a day or one of your sections, and sees the list grouped the way you have it laid out.
 
 ## How it fits together
 
@@ -35,7 +40,7 @@ Version 2 is a [Tauri](https://tauri.app) app: a Rust program that uses the web 
 | `src-tauri/src/platform.rs` | The few direct Windows calls: exact window placement, showing without stealing focus, waiting on the inbox folder |
 | `scripts/` | Release helpers: `make-latest-yml.js` writes the update manifest; `windows-check.ps1` installs, updates, measures and uninstalls on a real Windows machine in CI |
 
-Reminders are saved in `%APPDATA%\Sticky Reminders\reminders.json` (the same file and format as version 1). Claude's changes are dropped as small files in `inbox\`, and the app applies them within a couple of seconds. That way the app and Claude never write the same file at once, and Claude can still queue changes while the app is closed.
+Reminders are saved in `%APPDATA%\Sticky Reminders\reminders.json` (the same file and format as version 1). The layout adds only optional fields (`prefs.layout`, `prefs.sections`, and a reminder's `day` and `section`); how they work is set out in [docs/sections-scope.md](docs/sections-scope.md). Claude's changes are dropped as small files in `inbox\`, and the app applies them within a couple of seconds. That way the app and Claude never write the same file at once, and Claude can still queue changes while the app is closed.
 
 Once the window has been hidden for five minutes, the app closes it completely and idles as a tray icon using a few megabytes; the window is rebuilt when next needed (a pop-up, the tray, Ctrl+Alt+R, or Claude adding a reminder), which takes about half a second. `"unloadAfterSeconds"` in `prefs` in `reminders.json` changes the five minutes; `0` keeps the window loaded for good.
 
@@ -63,7 +68,7 @@ To see where start-up time goes, set the environment variable `STICKY_TRACE` to 
 
 Bump `version` in `package.json` and push to `main`. The **Build and publish Windows installer** workflow sees that no release exists for that version yet, builds on Windows, checks the installer on that machine (`scripts/windows-check.ps1`: update from 1.0.2, MCP, uninstall), and publishes release `vX.Y.Z` (`Sticky-Reminders-Setup-X.Y.Z.exe` + `latest.yml`). Installed copies pick it up through **Check for updates**, including copies still on 1.0.2, whose updater reads the same `latest.yml`.
 
-Pushes to the `slim` branch run the same build and checks without publishing anything; the installer is kept as a build artifact.
+Pushes to any other branch run the same build and checks (and the Linux tests) without publishing anything; the installer is kept as a build artifact.
 
 ## Build
 

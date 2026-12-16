@@ -79,6 +79,7 @@ public static class AppWin {
     }, IntPtr.Zero);
     return found;
   }
+  public static string Title(int pid) { var s = new StringBuilder(128); GetWindowText(Find(pid), s, 128); return s.ToString(); }
 }
 '@
 $Shots = [System.IO.Path]::GetFullPath($Shots); New-Item -ItemType Directory -Force -Path $Shots | Out-Null
@@ -426,6 +427,55 @@ Stage 'Driving the real window with keyboard and mouse' {
   core-add 'Shown with a banner'
   Start-Sleep -Seconds 3
   Shot $p 'v2-claude-added'
+}
+
+Stage 'Layouts: by day, own sections, and back to one list' {
+  $p = Get-Process -Name 'sticky-reminders' | Select-Object -First 1
+  function Saved { Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json }
+  # A settings change, dropped in the inbox the way the tray and Claude make changes.
+  function Inbox($op) {
+    $tmp = Join-Path $data 'inbox\layout.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($op | ConvertTo-Json -Depth 6 -Compress), [System.Text.UTF8Encoding]::new($false))
+    Move-Item $tmp (Join-Path $data "inbox\$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())-check.json")
+  }
+  function Until([scriptblock]$ok, [int]$ms = 6000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $ms) { try { if (& $ok) { return $true } } catch {}; Start-Sleep -Milliseconds 250 }
+    $false
+  }
+  $before = Tasks | ConvertTo-Json -Depth 6 -Compress
+  $ids = (Tasks).id -join ','
+  Inbox @{ op = 'prefs'; prefs = @{ layout = 'days' } }
+  Check (Until { (Saved).prefs.layout -eq 'days' }) 'layout set to "by day"'
+  Check ((Tasks | ConvertTo-Json -Depth 6 -Compress) -eq $before) '... every reminder exactly as before'
+  $tomorrow = (Get-Date).AddDays(1).ToString('yyyy-MM-dd')
+  # Claude files one under tomorrow.
+  $psi = [System.Diagnostics.ProcessStartInfo]::new($newExe, '--mcp')
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+  $m = [System.Diagnostics.Process]::Start($psi)
+  $m.StandardInput.WriteLine((@{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = 'add_reminder'; arguments = @{ title = 'Filed for tomorrow'; day = 'tomorrow' } } } | ConvertTo-Json -Depth 6 -Compress))
+  $m.StandardInput.WriteLine((@{ jsonrpc = '2.0'; id = 2; method = 'tools/call'; params = @{ name = 'list_reminders'; arguments = @{} } } | ConvertTo-Json -Depth 6 -Compress))
+  $m.StandardInput.Close(); $out = $m.StandardOutput.ReadToEndAsync(); [void]$out.Wait(10000); [void]$m.WaitForExit(5000)
+  Check (($out.Result -like '*Filed for tomorrow*, under *') -and ($out.Result -like '*Laid out by day.*') -and ($out.Result -like '*Tomorrow (*')) 'MCP: add_reminder with a day, and list_reminders grouped by day'
+  Check (Until { (Tasks | Where-Object { $_.title -eq 'Filed for tomorrow' }).day -eq $tomorrow }) "the app filed it under tomorrow ($tomorrow)"
+  $today = @(Tasks | Where-Object { -not $_.done -and -not $_.snoozeUntil -and -not ($_.day -gt (Get-Date).ToString('yyyy-MM-dd')) }).Count
+  Soft (Until { [AppWin]::Title($p.Id) -eq "Sticky Reminders ($today)" } 3000) "the count in the window's title is today's ($today): $([AppWin]::Title($p.Id))"
+  # Typed in the window: a day with no time files it under that day, in sight.
+  [AppWin]::SetForegroundWindow([AppWin]::Find($p.Id)) | Out-Null; Start-Sleep -Milliseconds 500
+  $r = (WinRect $p) -split '[, x]'; Mouse ([int]$r[0] + 200) ([int]$r[1] + 120) 'click'; Start-Sleep -Milliseconds 400
+  Keys 'n'; Keys 'Typed for tomorrow tomorrow~'
+  Soft (Until { $t = Tasks | Where-Object { $_.title -eq 'Typed for tomorrow' }; $t -and ($t.day -eq $tomorrow) -and (-not $t.snoozeUntil) } 5000) 'typed "… tomorrow" into the window: filed under tomorrow, not snoozed'
+  Keys '{ESC}'
+  Keys '^2'; Soft (WaitRect $p (Expected 'tall')) "Ctrl+2 tall: $(WinRect $p)"
+  Start-Sleep -Seconds 1; Shot $p 'v2-days'
+  Inbox @{ op = 'prefs'; prefs = @{ layout = 'custom' } }
+  Check (Until { (Saved).prefs.layout -eq 'custom' -and (Saved).prefs.sections[0].name -eq 'To do' }) 'layout set to "own sections": one section, "To do", to start with'
+  Start-Sleep -Seconds 1; Shot $p 'v2-sections'
+  Inbox @{ op = 'prefs'; prefs = @{ layout = 'list' } }
+  Check (Until { (Saved).prefs.layout -eq 'list' }) 'back to one list'
+  $was = $ids -split ','
+  Check ((@((Tasks).id | Where-Object { $was -contains $_ }) -join ',') -eq $ids) 'the reminders from before are in the same order'
+  Keys '^1'; Soft (WaitRect $p (Expected 'corner')) "back to the corner: $(WinRect $p)"
 }
 
 Stage 'Updating over itself: Setup.exe --updated /S /UPDATE --force-run (app running)' {

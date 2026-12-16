@@ -146,6 +146,52 @@ try:
     t_ = [x for x in state()['tasks'] if x['title'] == 'Timesheet'][0]
     check(not t_['done'] and datetime.datetime.fromtimestamp(t_['snoozeUntil'] / 1000).weekday() < 5, 'next occurrence is on a weekday')
 
+    # ---- layouts: by day, then the user's own sections, then back to one list with nothing lost
+    def inbox(op):
+        open(os.path.join(data, 'inbox', 'x.tmp'), 'w').write(json.dumps(op)); os.rename(os.path.join(data, 'inbox', 'x.tmp'), os.path.join(data, 'inbox', f'{int(time.time()*1000)}-{len(os.listdir(os.path.join(data, "inbox")))}-e2e.json'))
+    ymd = lambda n: (datetime.date.today() + datetime.timedelta(days=n)).isoformat()
+    def said(r): return r['result']['content'][0]['text']
+    def find(title): return [x for x in state()['tasks'] if x['title'] == title][0]
+    tasks_before = state()['tasks']
+    inbox(dict(op='prefs', prefs=dict(layout='days')))
+    check(wait(lambda: state()['prefs'].get('layout') == 'days', 5) and state()['tasks'] == tasks_before, 'layout set to "by day": one setting changed, every reminder as it was')
+    click(w, 200, -31); time.sleep(0.2)
+    subprocess.run(['xdotool', 'type', '--delay', '15', 'Ring Sam tomorrow']); time.sleep(0.4); shot('3c-days-typed'); subprocess.run(['xdotool', 'key', 'Return'])
+    check(wait(lambda: 'Ring Sam' in titles(), 5) and find('Ring Sam').get('day') == ymd(1) and not find('Ring Sam')['snoozeUntil'], 'typed "Ring Sam tomorrow": filed under tomorrow, in sight (not snoozed)')
+    today_count = lambda: sum(1 for x in state()['tasks'] if not x['done'] and not x['snoozeUntil'] and (x.get('day', '') <= ymd(0) or (x.get('due') or 1e18) <= time.time() * 1000))
+    check(wait(lambda: sh('xdotool', 'getwindowname', w) == f'Sticky Reminders ({today_count()})', 3) and today_count() == open_count() - 1, f'the count is what is left for today: {sh("xdotool", "getwindowname", w)}')
+    r = rpc(34, 'tools/call', dict(name='add_reminder', arguments=dict(title='Book the van', day='tomorrow', position='bottom')))
+    check(', under ' in said(r) and 'shows once' not in said(r), 'MCP add_reminder with a day: ' + said(r)[:70])
+    check(wait(lambda: 'Book the van' in titles() and find('Book the van').get('day') == ymd(1), 5), '... filed under tomorrow by the app')
+    r = rpc(35, 'tools/call', dict(name='list_reminders', arguments={}))
+    check(said(r).startswith('Laid out by day.\n\nToday:\n') and '\n\nTomorrow (' in said(r) and said(r).index('Tomorrow (') < said(r).index('Ring Sam'), 'MCP list_reminders groups by day')
+    time.sleep(0.4); shot('3d-days-corner')
+    click(w, -190, 32); wait(lambda: geom(w) == (1301, 12, 607, 1056), 3); time.sleep(12.5); shot('3e-days-tall')   # (the "Claude added" message has gone by now)
+    # drag a note from Today down past the other days with the real mouse: it is filed under a later day; Ctrl+Z puts it back
+    x, y, ww, hh = geom(w)
+    subprocess.run(['xdotool', 'mousemove', str(x + 300), str(y + 100)]); time.sleep(0.1); subprocess.run(['xdotool', 'mousedown', '1'])
+    for yy in range(y + 110, y + hh - 110, 24): subprocess.run(['xdotool', 'mousemove', str(x + 300), str(yy)]); time.sleep(0.03)
+    time.sleep(0.2); shot('3f-days-dragging'); subprocess.run(['xdotool', 'mouseup', '1'])
+    far = lambda: [x['title'] for x in state()['tasks'] if x.get('day', '') > ymd(1)]
+    check(wait(lambda: len(far()) == 1, 5), f'dragged a note from Today down to a later day with the mouse: {far()} {[x.get("day") for x in state()["tasks"] if x.get("day")]}')
+    time.sleep(0.3); shot('3g-days-dragged')
+    subprocess.run(['xdotool', 'key', 'ctrl+z'])
+    check(wait(lambda: far() == [], 5), 'Ctrl+Z put it back in Today')
+    # the user's own sections
+    inbox(dict(op='prefs', prefs=dict(layout='custom')))
+    check(wait(lambda: [s_['name'] for s_ in state()['prefs'].get('sections', [])] == ['To do'], 5), 'layout set to "own sections": starts with one section, "To do"')
+    r = rpc(36, 'tools/call', dict(name='update_reminder', arguments=dict(id='Book the van', section='Deliveries')))
+    check(said(r).startswith('Updated "Book the van", in Deliveries.'), 'MCP update_reminder with a section: ' + said(r)[:60])
+    check(wait(lambda: [s_['name'] for s_ in state()['prefs']['sections']] == ['To do', 'Deliveries'] and find('Book the van').get('section') == state()['prefs']['sections'][1]['id'], 5), '... a new section name made the section, and the reminder is in it')
+    r = rpc(37, 'tools/call', dict(name='list_reminders', arguments={}))
+    check(said(r).startswith('Laid out in sections.\n\nTo do:\n') and '\n\nDeliveries:\n' in said(r), 'MCP list_reminders groups by section')
+    time.sleep(0.4); shot('3h-sections-tall')
+    subprocess.run(['xdotool', 'key', 'ctrl+1']); wait(lambda: geom(w) == (1301, 727, 607, 341), 3); time.sleep(0.4); shot('3i-sections-corner')
+    order = [x['id'] for x in state()['tasks']]
+    inbox(dict(op='prefs', prefs=dict(layout='list')))
+    check(wait(lambda: state()['prefs'].get('layout') == 'list', 5) and [x['id'] for x in state()['tasks']] == order and all(t_ in state()['tasks'] for t_ in tasks_before), 'back to one list: same order, and the reminders from before are untouched')
+    time.sleep(0.3); shot('3j-list-again')
+
     # window sizes
     click(w, -190, 32); check(wait(lambda: geom(w) == (1301, 12, 607, 1056), 3), f'Tall button: {geom(w)}')
     check(state()['prefs']['mode'] == 'tall', 'size remembered'); time.sleep(0.3); shot('4-tall')

@@ -1,10 +1,11 @@
-name: Check the slim build (no release)
-# Builds the Windows installer on pushes to the slim branch and checks it on a
-# real Windows machine. Nothing is published: the installer is kept as a build
-# artifact, and the results are attached to the commit as annotations.
+name: Check a branch (no release)
+# Builds the Windows installer on pushes to any branch but main and checks it on
+# a real Windows machine; runs the tests and the end-to-end check on Linux.
+# Nothing is published: the installer is kept as a build artifact, and the
+# results are attached to the commit as annotations.
 on:
   push:
-    branches: [slim]
+    branches-ignore: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -72,6 +73,9 @@ jobs:
       - name: Screenshot v2-full (attached as text, so it can be read without downloading the artifact)
         if: always()
         run: node scripts/ci-annotate.js "Screenshot v2-full" shots/v2-full.jpg --base64
+      - name: Screenshot v2-days (attached as text, so it can be read without downloading the artifact)
+        if: always()
+        run: node scripts/ci-annotate.js "Screenshot v2-days" shots/v2-days.jpg --base64
       - name: Screenshot v2-claude-added (attached as text, so it can be read without downloading the artifact)
         if: always()
         run: node scripts/ci-annotate.js "Screenshot v2-claude-added" shots/v2-claude-added.jpg --base64
