@@ -346,6 +346,41 @@ function fakeApp() {
   assert.strictEqual(await page.evaluate(() => !document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))), true);
   assert.strictEqual(await page.evaluate(() => !document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true }))), true);
 
+  // corner-sized window: the right-click menu stays inside it (scrolling if it must)
+  await page.setViewportSize({ width: 607, height: 341 });
+  await page.evaluate(() => window.__fake.push('state', window.__fake.state));
+  const cRows = await page.$$('#act .row');
+  const lastRow = await cRows[Math.min(3, cRows.length - 1)].boundingBox();
+  await page.mouse.click(lastRow.x + 200, Math.min(lastRow.y + 20, 320), { button: 'right' });
+  const mb = await page.$eval('.menu', m => { const r = m.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, scroll: m.scrollHeight > m.clientHeight }; });
+  assert.ok(mb.top >= 0 && mb.bottom <= 341, 'menu inside the window: ' + JSON.stringify(mb));
+  await page.keyboard.press('Escape');
+
+  // double-click edits only on the title text, not elsewhere on the note
+  await page.setViewportSize({ width: 607, height: 1000 });
+  const firstRow = await page.$('#act .row');
+  const metaEl = await firstRow.$('.tx .m');
+  if (metaEl) { await metaEl.dblclick(); assert.strictEqual(await page.$('#edit'), null, 'meta line does not edit'); }
+  const row2 = await page.$('#act .row');
+  const rowBox = await row2.boundingBox(), tb = await (await row2.$('.tx b')).boundingBox();
+  await page.mouse.dblclick(tb.x + tb.width + 40, rowBox.y + rowBox.height / 2);
+  assert.strictEqual(await page.$('#edit'), null, 'empty part of the note does not edit');
+  await (await page.$('#act .row .tx b')).dblclick();
+  assert.ok(await page.$('#edit'), 'title edits');
+  await page.fill('#edit', '!Now urgent'); await page.press('#edit', 'Enter');
+  assert.deepStrictEqual((await calls('act')).pop().op, { op: 'update', id: '99990000', title: 'Now urgent', urgent: true });
+
+  // drag handles all the same grey, selected or not
+  await page.keyboard.press('ArrowDown');
+  const gripLooks = await page.$$eval('#act .row .grip', g => [...new Set(g.map(e => getComputedStyle(e).color + '/' + getComputedStyle(e).opacity))]);
+  assert.strictEqual(gripLooks.length, 1, 'grips: ' + gripLooks);
+
+  // tray only by default; the taskbar switch saves a setting
+  await page.evaluate(() => window.__sr('open-settings', null));
+  assert.strictEqual(await page.$eval('#sTaskbar', e => e.checked), false);
+  await page.click('label:has(#sTaskbar)');
+  assert.deepStrictEqual((await calls('act')).pop(), { op: { op: 'prefs', prefs: { taskbar: true } } });
+
   assert.deepStrictEqual(errors, []);
   await browser.close(); server.close();
   console.log('ui: all tests passed');

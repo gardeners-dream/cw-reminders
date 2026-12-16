@@ -1,7 +1,7 @@
 {
   "name": "sticky-reminders",
   "productName": "Sticky Reminders",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Sticky-note reminders that pop up on a schedule, which Claude can add to.",
   "author": "Sticky Reminders",
   "license": "UNLICENSED",

@@ -116,8 +116,9 @@ fn show_count(app: &AppHandle) {
     let Some(w) = window(app) else { return };
     let open = with(app, |i| i.state.active_count());
     let _ = w.set_title(&if open == 0 { "Sticky Reminders".to_string() } else { format!("Sticky Reminders ({open})") });
+    // The taskbar badge only when there is a taskbar button; the tray icon always shows the count.
     #[cfg(windows)]
-    let _ = w.set_overlay_icon(platform::badge(open));
+    let _ = w.set_overlay_icon(if with(app, |i| i.state.prefs.taskbar()) { platform::badge(open) } else { None });
 }
 
 /* ---------- window sizes on the primary display ---------- */
@@ -244,7 +245,7 @@ fn on_moved(app: &AppHandle) {
 /* ---------- the window itself ---------- */
 
 fn create_window(app: &AppHandle) {
-    let (mode, on_top) = with(app, |i| (i.state.prefs.mode().to_string(), i.state.prefs.on_top()));
+    let (mode, on_top, taskbar) = with(app, |i| (i.state.prefs.mode().to_string(), i.state.prefs.on_top(), i.state.prefs.taskbar()));
     let built = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
         .title("Sticky Reminders")
         .visible(false)
@@ -254,6 +255,7 @@ fn create_window(app: &AppHandle) {
         .min_inner_size(320.0, 220.0)
         .inner_size(607.0, 329.0)
         .always_on_top(on_top)
+        .skip_taskbar(!taskbar)
         // Web view switches (Windows). The first two lines are what Tauri sets by default; the
         // rest stop the web view's own background chores (update checks, syncing, reporting),
         // none of which a page that only ever shows local files needs. On a Windows test
@@ -485,6 +487,10 @@ fn act(app: &AppHandle, op: &Value, user: bool) -> Value {
 fn apply_prefs(app: &AppHandle, changed: &Value) {
     if let Some(w) = window(app) {
         let _ = w.set_always_on_top(with(app, |i| i.state.prefs.on_top()));
+        if changed.get("taskbar").is_some() {
+            let _ = w.set_skip_taskbar(!with(app, |i| i.state.prefs.taskbar()));
+            show_count(app);
+        }
     }
     if let Some(on) = changed.get("autostart") {
         set_autostart(core::truthy(Some(on)));
@@ -830,6 +836,8 @@ fn refresh_tray(app: &AppHandle) {
         tip += " · update available";
     }
     let _ = tray.set_tooltip(Some(tip));
+    let scale = work_area(app).map_or(1.0, |(_, s)| s);
+    let _ = tray.set_icon(Some(platform::with_count(tray_icon(scale), open)));
     if let Ok(menu) = build_menu(app) {
         let _ = tray.set_menu(Some(menu));
     }

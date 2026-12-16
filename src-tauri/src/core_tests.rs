@@ -406,3 +406,29 @@ fn due_repeat_pause_and_tidying() {
     let back = State::parse(&s.to_value().to_string()).unwrap();
     assert_eq!(back, s);
 }
+
+#[test]
+fn new_notes_take_the_least_used_colour() {
+    let now = 1_800_000_000_000;
+    let mk = |id: &str, c: i64, created: i64, extra: serde_json::Value| {
+        let mut m = json!({ "id": id, "title": id, "source": "me", "color": c, "created": created, "done": false, "snoozeUntil": null });
+        for (k, v) in extra.as_object().unwrap() { m[k] = v.clone(); }
+        Task(m.as_object().unwrap().clone())
+    };
+    // empty board: yellow first
+    assert_eq!(pick_colour(&[], now), 0);
+    // green, yellow, pink in use: orange is the one missing
+    let b = vec![mk("a", 1, 1, json!({})), mk("b", 0, 2, json!({})), mk("c", 3, 3, json!({}))];
+    assert_eq!(pick_colour(&b, now), 2);
+    // all four used once: the colour after the newest note's (pink → yellow)
+    let mut b2 = b.clone(); b2.push(mk("d", 2, 2, json!({})));
+    assert_eq!(pick_colour(&b2, now), 0);
+    // done, urgent and Claude's blue notes don't count
+    let b3 = vec![mk("a", 0, 1, json!({ "done": true })), mk("b", 0, 2, json!({ "urgent": true })), mk("c", 0, 3, json!({ "source": "claude" })), mk("d", 1, 4, json!({}))];
+    assert_eq!(pick_colour(&b3, now), 2);
+    // and adding a note uses it
+    let mut st = State::default();
+    st.tasks = b.clone();
+    let t = apply_op(&mut st, &json!({ "op": "add", "task": { "title": "New" } }), now).unwrap().unwrap();
+    assert_eq!(t.0["color"], json!(2));
+}

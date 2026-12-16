@@ -190,9 +190,13 @@ function openMenu(html, x, y) {
   closeMenu();
   menu = document.createElement('div'); menu.className = 'menu'; menu.innerHTML = html;
   document.body.appendChild(menu);
+  // Always inside the window: open below the pointer if it fits, else above, else as high as it
+  // can go; a menu taller than the window scrolls.
+  menu.style.maxHeight = (innerHeight - 12) + 'px';
   const w = menu.offsetWidth, h = menu.offsetHeight;
   menu.style.left = Math.max(6, Math.min(x, innerWidth - w - 6)) + 'px';
-  menu.style.top = Math.max(6, y + h > innerHeight - 6 ? y - h : y) + 'px';
+  const top = y + h <= innerHeight - 6 ? y : y - h >= 6 ? y - h : innerHeight - h - 6;
+  menu.style.top = Math.max(6, top) + 'px';
   menu.querySelector('button')?.focus();
   return menu;
 }
@@ -254,7 +258,9 @@ function startEdit(id) { editing = id; render(); }
 function finishEdit(save) {
   const ed = $('edit'); if (!ed || !editing) return;
   const id = editing, v = ed.value.trim(); editing = null;
-  if (save && v) act({ op: 'update', id, title: v }); else render();
+  // A leading "!" marks it urgent, as in the add box.
+  const urgent = v.startsWith('!'), title = v.replace(/^!+\s*/, '');
+  if (save && title) act(urgent ? { op: 'update', id, title, urgent: true } : { op: 'update', id, title }); else render();
 }
 body.addEventListener('keydown', e => {
   if (e.target.id !== 'edit') return;
@@ -262,7 +268,7 @@ body.addEventListener('keydown', e => {
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finishEdit(false); }
 });
 body.addEventListener('focusout', e => { if (e.target.id === 'edit') finishEdit(true); });
-body.addEventListener('dblclick', e => { const li = e.target.closest('.row'); if (li && e.target.closest('.tx')) startEdit(li.dataset.id); });
+body.addEventListener('dblclick', e => { const li = e.target.closest('.row'); if (li && e.target.closest('.tx b')) startEdit(li.dataset.id); });
 
 /* clicks */
 body.addEventListener('click', e => {
@@ -279,18 +285,26 @@ body.addEventListener('click', e => {
 });
 body.addEventListener('contextmenu', e => { const li = e.target.closest('.row'); if (!li) return; e.preventDefault(); sel = li.classList.contains('done') || li.classList.contains('snzd') ? sel : li.dataset.id; rowMenu(li.dataset.id, e.clientX, e.clientY); });
 
+// Mark a note selected without redrawing the list, so a double-click on its title still lands.
+function select(li) {
+  sel = li.dataset.id;
+  document.querySelectorAll('.row.sel').forEach(x => x !== li && x.classList.remove('sel'));
+  li.classList.add('sel');
+}
+
 /* drag to reprioritise (handle, or the note itself) */
 body.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
   const li = e.target.closest('#act>.row'); if (!li || e.target.closest('button,input')) return;
-  if (query) { sel = li.dataset.id; render(); return; } // a filtered list can't be reordered
+  if (query) { select(li); return; } // a filtered list can't be reordered
   const list = li.parentNode, r = li.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
   let tx = 0, ty = 0, moved = false;
-  li.setPointerCapture(e.pointerId);
   const place = ev => { const b = li.getBoundingClientRect(); tx = ev.clientX - ox - (b.left - tx); ty = ev.clientY - oy - (b.top - ty); li.style.translate = `${tx}px ${ty}px`; };
   const mv = ev => {
     if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 5) return;
-    if (!moved) { moved = dragging = true; li.classList.add('lift'); closeMenu(); }
+    // Capture only once it is a drag: capturing on press would send a click or double-click to
+    // the note itself instead of the title under the pointer.
+    if (!moved) { moved = dragging = true; li.classList.add('lift'); closeMenu(); try { li.setPointerCapture(e.pointerId); } catch {} }
     place(ev);
     const kids = [...list.children];
     const s = kids.find(s => { if (s === li) return false; const q = s.getBoundingClientRect(); return ev.clientY > q.top && ev.clientY < q.bottom; });
@@ -301,7 +315,7 @@ body.addEventListener('pointerdown', e => {
   const up = () => {
     removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
     dragging = false;
-    if (!moved) { sel = li.dataset.id; render(); return; }
+    if (!moved) { select(li); return; }
     li.style.translate = ''; li.classList.remove('lift');
     const ids = [...list.children].map(x => x.dataset.id);
     // Show the new order straight away, then save it.
@@ -399,7 +413,7 @@ function fillSettings() {
   $('sStart').value = String(p.startHour ?? 8); $('sEnd').value = String(p.endHour ?? 17);
   $('fDaily').hidden = $('sInt').value !== 'daily';
   $('fHours').hidden = ['daily', 'off'].includes($('sInt').value);
-  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false;
+  $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false; $('sTaskbar').checked = !!p.taskbar;
   $('sVer').textContent = 'Sticky Reminders ' + (upd.current || '');
   refreshNext();
 }
@@ -410,7 +424,7 @@ $('sInt').addEventListener('change', e => { const v = e.target.value; setPref(v 
 $('sDaily').addEventListener('change', e => { if (e.target.value) setPref({ dailyTime: e.target.value }); });
 $('sStart').addEventListener('change', e => { const v = +e.target.value; setPref({ startHour: v, endHour: Math.max(v, +$('sEnd').value) }); });
 $('sEnd').addEventListener('change', e => { const v = +e.target.value; setPref({ endHour: v, startHour: Math.min(v, +$('sStart').value) }); });
-[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
+[['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sTaskbar', 'taskbar'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
 $('sDone').onclick = closeSettings;
 $('sUpd').onclick = () => { closeSettings(); api.checkUpdates(); };
 api.on('open-settings', openSettings);

@@ -9,9 +9,9 @@ A small Windows desktop app for reminders that pop up on a schedule, in a sticky
 - **Type a time after a reminder** and it's understood: "call the bank at 3pm", "ring Sam tomorrow", "chase the quote in 2 hours", "monday 9am". The reminder waits (snoozed) until then. A small hint under the box shows how it was read; click the hint to keep your words as typed.
 - **Due dates:** "VAT return by friday" (or right-click → Due) shows now and, once overdue, turns red and moves to the top.
 - **Repeating reminders:** "stock report every monday 9am", "timesheet every weekday", "pay rent monthly", or right-click → Repeat. Ticking one off brings it back next time round.
-- **Colours:** right-click a note to pick its colour.
+- **Colours:** a new note takes the paper colour least used on the board (on a tie, the next one round). Right-click a note to pick another.
 - **Search** with Ctrl+F.
-- The number of open reminders shows on the taskbar button (a small red badge), in the window's title and in the tray tooltip.
+- It lives in the tray only, with no taskbar button (Settings → "Show on the taskbar too" adds one). The number of open reminders shows as a small red badge on the tray icon (and on the taskbar button, if shown), in the window's title and in the tray tooltip.
 - Completed reminders are cleared a week after they were ticked (switch off in Settings).
 - **Updates:** checked every four hours. A waiting update puts a red dot on the ⋯ button, leads its menu ("Install version X", then "Restart to update"), shows in the tray menu and comes back as a banner after other messages until you install it or press **Later** (which hides the banner until tomorrow). **Check for updates** is in the ⋯ menu and the tray.
 - Starts with Windows and lives in the tray. Ctrl+Alt+R shows it from anywhere.

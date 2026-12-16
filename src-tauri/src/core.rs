@@ -221,6 +221,10 @@ impl Prefs {
     pub fn snap(&self) -> bool {
         self.on("snap")
     }
+    /// Off unless switched on: by default the app lives in the tray only, with no taskbar button.
+    pub fn taskbar(&self) -> bool {
+        self.on("taskbar")
+    }
     /// On unless it has been switched off.
     pub fn autostart(&self) -> bool {
         self.0.get("autostart") != Some(&Value::Bool(false))
@@ -493,7 +497,27 @@ pub fn find(state: &State, reference: Option<&Value>) -> Res<usize> {
     }
 }
 
-fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64) -> Res<Task> {
+/// The paper colour for a new note: whichever is least used among the open notes that show
+/// their own colour (not urgent or overdue red, not Claude's blue). On a tie, the next colour
+/// round from the newest such note's, so a new note doesn't match the one before it.
+pub fn pick_colour(tasks: &[Task], now: i64) -> i64 {
+    let shown: Vec<&Task> = tasks.iter()
+        .filter(|t| !t.done() && !t.urgent() && !t.overdue(now) && (t.source() != "claude" || truthy(t.0.get("colorSet"))))
+        .collect();
+    let colour = |t: &Task| t.0.get("color").and_then(Value::as_i64).unwrap_or(0);
+    let mut count = [0usize; COLOURS as usize];
+    for t in &shown {
+        if let Some(c) = count.get_mut(colour(t) as usize) {
+            *c += 1;
+        }
+    }
+    let newest = shown.iter().max_by_key(|t| t.0.get("created").and_then(Value::as_i64).unwrap_or(0));
+    let start = newest.map_or(0, |t| (colour(t) + 1).rem_euclid(COLOURS));
+    let fewest = *count.iter().min().unwrap_or(&0);
+    (0..COLOURS).map(|k| (start + k) % COLOURS).find(|c| count[*c as usize] == fewest).unwrap_or(0)
+}
+
+fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64, tasks: &[Task]) -> Res<Task> {
     let title = text(t.get("title")).trim().to_string();
     if title.is_empty() {
         return Err("A reminder needs a title".into());
@@ -501,11 +525,7 @@ fn make_task(t: &Map<String, Value>, prefs: &Prefs, now: i64) -> Res<Task> {
     let id = text(t.get("id"));
     let colour = match t.get("color").and_then(Value::as_f64) {
         Some(c) if c.fract() == 0.0 => c as i64,
-        _ => {
-            let mut b = [0u8; 1];
-            let _ = getrandom::fill(&mut b);
-            b[0] as i64 % COLOURS
-        }
+        _ => pick_colour(tasks, now),
     };
     let snooze = match t.get("snoozeUntil") {
         Some(v) if truthy(Some(v)) => Some(resolve_when(v, prefs, now)?),
@@ -618,7 +638,7 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                     spec.insert("repeat".into(), Value::from(r));
                 }
             }
-            let task = make_task(&spec, &state.prefs, now)?;
+            let task = make_task(&spec, &state.prefs, now, &state.tasks)?;
             if let Some(old) = state.tasks.iter().find(|t| t.id() == task.id()) {
                 return Ok(Some(old.clone())); // replayed op
             }

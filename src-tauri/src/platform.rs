@@ -153,18 +153,64 @@ impl FolderWatch {
     }
 }
 
+/// The tray icon with a small red count in its bottom-right corner (1–9, then 9+). Unchanged for 0.
+pub fn with_count(icon: tauri::image::Image<'static>, n: usize) -> tauri::image::Image<'static> {
+    if n == 0 {
+        return icon;
+    }
+    let (w, h) = (icon.width() as usize, icon.height() as usize);
+    let mut px = icon.rgba().to_vec();
+    let scale = (w / 16).max(1);
+    let glyphs: Vec<usize> = if n > 9 { vec![9, 10] } else { vec![n] };
+    let text_w = glyphs.len() * 3 * scale + (glyphs.len() - 1) * scale;
+    let d = (text_w + 3 * scale).max(5 * scale + 4 * scale).min(w); // circle diameter
+    let (cx, cy, r) = (w as f32 - d as f32 / 2.0, h as f32 - d as f32 / 2.0, d as f32 / 2.0);
+    for y in h - d..h {
+        for x in w - d..w {
+            let dist = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let a = (r - dist + 0.5).clamp(0.0, 1.0);
+            if a > 0.0 {
+                let i = (y * w + x) * 4;
+                for (k, c) in [0xe5u8, 0x48, 0x4d].iter().enumerate() {
+                    px[i + k] = (*c as f32 * a + px[i + k] as f32 * (1.0 - a)) as u8;
+                }
+                px[i + 3] = px[i + 3].max((a * 255.0) as u8);
+            }
+        }
+    }
+    let (x0, y0) = (w - d + (d - text_w) / 2, h - d + (d - 5 * scale) / 2);
+    for (k, g) in glyphs.iter().enumerate() {
+        let gx = x0 + k * 4 * scale;
+        for (row, bits) in DIGITS[*g].iter().enumerate() {
+            for col in 0..3 {
+                if bits >> (2 - col) & 1 == 1 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let i = ((y0 + row * scale + dy) * w + gx + col * scale + dx) * 4;
+                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tauri::image::Image::new_owned(px, w as u32, h as u32)
+}
+
+/// 3×5 digits 0–9 and "+", one row per line, three bits per row (left to right).
+const DIGITS: [[u8; 5]; 11] = [
+    [7, 5, 5, 5, 7], [2, 6, 2, 2, 7], [7, 1, 7, 4, 7], [7, 1, 7, 1, 7], [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7], [7, 4, 7, 5, 7], [7, 1, 1, 2, 2], [7, 5, 7, 5, 7], [7, 5, 7, 1, 7],
+    [0, 2, 7, 2, 0],
+];
+
 /// A red badge with a number in it (1–9, then 9+), for the taskbar button. `None` for 0.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn badge(n: usize) -> Option<tauri::image::Image<'static>> {
     if n == 0 {
         return None;
     }
-    // 3×5 digits, one row per line, three bits per row (left to right).
-    const FONT: [[u8; 5]; 11] = [
-        [7, 5, 5, 5, 7], [2, 6, 2, 2, 7], [7, 1, 7, 4, 7], [7, 1, 7, 1, 7], [5, 5, 7, 1, 1],
-        [7, 4, 7, 1, 7], [7, 4, 7, 5, 7], [7, 1, 1, 2, 2], [7, 5, 7, 5, 7], [7, 5, 7, 1, 7],
-        [0, 2, 7, 2, 0], // +
-    ];
+    const FONT: [[u8; 5]; 11] = DIGITS;
     const S: usize = 32;
     let glyphs: Vec<usize> = if n > 9 { vec![9, 10] } else { vec![n] };
     let scale = if glyphs.len() == 1 { 4 } else { 3 };
@@ -201,6 +247,23 @@ pub fn badge(n: usize) -> Option<tauri::image::Image<'static>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tray_count() {
+        for size in [16u32, 24, 32, 48] {
+            let icon = tauri::image::Image::new_owned(vec![0u8; (size * size * 4) as usize], size, size);
+            let same = super::with_count(icon.clone(), 0);
+            assert_eq!(same.rgba(), icon.rgba());
+            for n in [1, 7, 12] {
+                let c = super::with_count(icon.clone(), n);
+                let px = c.rgba();
+                let k = size * 3 / 4; let corner = (k * size + k) as usize * 4; // inside the red circle
+                assert!(px[corner + 3] > 200, "badge drawn at {size}px for {n}");
+                assert_eq!(px[3], 0, "top-left untouched at {size}px");
+                assert!(px.chunks(4).any(|p| p == [255, 255, 255, 255]), "digits at {size}px for {n}");
+            }
+        }
+    }
+
     #[test]
     fn badge() {
         assert!(super::badge(0).is_none());
