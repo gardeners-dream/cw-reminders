@@ -27,9 +27,15 @@ const $ = id => document.getElementById(id);
 const body = $('body'), win = $('win');
 let state = { tasks: [], prefs: {} }, mode = 'corner', sel = null, menu = null, editing = null, dragging = false, query = '';
 const openSec = { snz: false, done: false };
+// Sections: `shutDay` remembers which day sections are folded away, `editingSec` is the section being
+// renamed, `into` is where the "New reminder" box is aimed ({day} or {section}), `targets` is what
+// dropping a note into each section on screen sets.
+const shutDay = {};
+let editingSec = null, into = null, targets = {};
 // yellow, green, orange, pink, then blue (Claude's colour, which can also be picked by hand)
 const PAPER = ['#ffe36e', '#c6efa9', '#ffca8c', '#ffc2dc', '#a9d1ff'], RED = '#ff9d92';
 const COLOUR_NAMES = ['Yellow', 'Green', 'Orange', 'Pink', 'Blue'];
+const LAYOUTS = [['list', 'One list'], ['days', 'By day'], ['custom', 'Sections']];
 const REPEATS = [['', 'Off'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly'], ['monthly', 'Monthly']];
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -46,12 +52,55 @@ const overdue = t => !t.done && t.due && t.due <= Date.now();
 const colour = t => t.urgent || overdue(t) ? RED : t.source === 'claude' && !t.colorSet ? PAPER[4] : PAPER[(t.color ?? 0) % PAPER.length];
 const tilt = t => { let h = 0; for (const c of t.id) h = (h * 31 + c.charCodeAt(0)) | 0; return ((Math.abs(h) % 9) - 4) * 0.08 + 'deg'; };
 const active = () => state.tasks.filter(t => !t.done && !t.snoozeUntil);
+
+/* layouts: one list, a section per day, or the user's own sections */
+const DAYS = 7; // today, tomorrow and five more by name; then "Later"
+const sections = () => (Array.isArray(state.prefs.sections) ? state.prefs.sections : []).filter(s => s && s.id);
+const layout = () => state.prefs.layout === 'days' ? 'days' : state.prefs.layout === 'custom' && sections().length ? 'custom' : 'list';
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const dayAt = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return d; };
+// How many days from today a date ("2026-12-17") is; a day gone by, or no day, is today.
+function daysTo(day) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(day || ''); if (!m) return 0;
+  return Math.max(0, Math.round((new Date(+m[1], m[2] - 1, +m[3], 12) - dayAt(0)) / 864e5));
+}
+const daysAhead = t => overdue(t) ? 0 : daysTo(t.day);
+const dayName = (n, short) => n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n >= DAYS ? 'Later' : dayAt(n).toLocaleDateString('en-GB', { weekday: short ? 'short' : 'long' });
+const dayDate = n => dayAt(n).toLocaleDateString('en-GB', { weekday: n >= DAYS ? 'short' : undefined, day: 'numeric', month: 'short' });
+// Every section of the current layout, with the open notes that belong in each.
+function groups() {
+  const act = active().filter(matches), L = layout();
+  if (L === 'days') return Array.from({ length: DAYS + 1 }, (_, n) => ({
+    key: 'd' + n, name: dayName(n), sub: n && n < DAYS ? dayDate(n) : '', tasks: act.filter(t => Math.min(daysAhead(t), DAYS) === n),
+    target: { day: n ? ymd(dayAt(n)) : null }, shut: !!shutDay['d' + n], bare: n === 0,
+    // Later, and weekend days when pop-ups skip weekends, only show when there is something in them (or a note is being dragged).
+    ghost: n === DAYS || (n > 1 && [0, 6].includes(dayAt(n).getDay()) && !state.prefs.weekends) }));
+  if (L === 'custom') {
+    const secs = sections();
+    return secs.map((sec, i) => ({ key: sec.id, sec, name: sec.name || 'Untitled', sub: '', tasks: act.filter(t => Math.max(0, secs.findIndex(x => x.id === t.section)) === i), target: { section: sec.id }, shut: !!sec.collapsed }));
+  }
+  return [{ key: 'all', tasks: act, target: {} }];
+}
+// The sections on screen. The corner stays a short list: today only, or just the sections with something in them.
+function shown() {
+  const L = layout(), gs = groups();
+  if (L === 'list') return gs;
+  if (query) return gs.filter(g => g.tasks.length).map(g => ({ ...g, shut: false }));
+  if (mode === 'corner') return L === 'days' ? [gs[0]] : gs.filter(g => g.tasks.length);
+  return gs;
+}
+// Open notes in the order they appear, for the arrow keys.
+const visible = () => shown().filter(g => !g.shut).flatMap(g => g.tasks);
+const toDo = () => layout() === 'days' ? active().filter(t => !daysAhead(t)).length : active().length;
+const laterCount = () => layout() === 'days' ? active().filter(daysAhead).length : 0;
+const subText = () => `${toDo()} to do${layout() === 'days' ? ' today' + (laterCount() ? `, ${laterCount()} later` : '') : ''} · ${nextNudgeLabel()}`;
 const matches = t => !query || (t.title + ' ' + (t.note || '')).toLowerCase().includes(query);
 const pausedUntil = () => state.prefs.pausedUntil > Date.now() ? state.prefs.pausedUntil : null;
 
 let nextAt = null;
 function nextNudgeLabel() { return !state.prefs.nudges ? 'pop-ups off' : pausedUntil() ? 'pop-ups paused until ' + when(pausedUntil()) : nextAt ? 'next pop-up ' + when(nextAt) : ''; }
-async function refreshNext() { nextAt = await api.nextNudge(); $('sub').textContent = `${active().length} to do · ${nextNudgeLabel()}`; if (!$('settings').hidden) $('sNext').textContent = nextAt ? 'Next pop-up: ' + when(nextAt) : 'Pop-ups are off.'; }
+async function refreshNext() { nextAt = await api.nextNudge(); $('sub').textContent = subText(); if (!$('settings').hidden) $('sNext').textContent = nextAt ? 'Next pop-up: ' + when(nextAt) : 'Pop-ups are off.'; }
 
 const I = {
   tick: '<svg viewBox="0 0 12 12"><path d="M2.5 6.3l2.4 2.4L9.6 3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -72,6 +121,7 @@ function row(t, kind) {
     t.snoozeUntil ? `<span>Back ${esc(when(t.snoozeUntil))}</span>` : t.done && t.doneAt ? `<span>Done ${esc(when(t.doneAt))}</span>` : '',
     t.due && !late && !t.done && `<span>Due ${esc(when(t.due))}</span>`,
     t.repeat && REPEAT_LABEL[t.repeat] && `<span title="Repeats">↻ ${REPEAT_LABEL[t.repeat]}</span>`,
+    !kind && layout() === 'days' && daysAhead(t) >= DAYS && `<span>${esc(dayDate(daysAhead(t)))}</span>`,
     !t.snoozeUntil && !t.done && t.note && `<span>${hilite(t.note)}</span>`]
     .filter(Boolean).join(' · ');
   const title = editing === t.id ? `<input id="edit" value="${esc(t.title)}" maxlength="300">` : `<b>${hilite(t.title)}</b>`;
@@ -82,24 +132,48 @@ function row(t, kind) {
   </li>`;
 }
 
+function groupHtml(g, bare) {
+  const n = g.tasks.length;
+  const cls = ['grp', g.shut ? 'shut' : '', n ? '' : 'none', g.ghost && !n ? 'ghost' : ''].filter(Boolean).join(' ');
+  const where = g.sec ? 'in ' + g.name : 'for ' + g.name.toLowerCase();
+  const name = editingSec === g.key ? `<input id="secEdit" value="${esc(g.sec.name)}" maxlength="40" aria-label="Section name">`
+    : `<button data-a="grp" title="${g.shut ? 'Show' : 'Hide'}" aria-expanded="${!g.shut}"><i>›</i><b>${esc(g.name)}</b>${g.sub ? `<span>${esc(g.sub)}</span>` : ''}${n ? `<em>${n}</em>` : ''}</button>`;
+  const head = bare ? '' : `<div class="gh">${name}${g.sec ? '<button class="gb" data-a="gmenu" title="Rename, move or delete this section">⋯</button>' : ''}<button class="gb" data-a="gadd" title="New reminder ${esc(where)}">+</button></div>`;
+  return `<section class="${cls}" data-g="${esc(g.key)}">${head}<ul>${g.tasks.map(t => row(t, '')).join('')}</ul></section>`;
+}
+
 function render() {
-  const all = active(), act = all.filter(matches);
+  const L = layout(), gs = shown(), act = gs.flatMap(g => g.tasks);
   const snz = state.tasks.filter(t => !t.done && t.snoozeUntil && matches(t)).sort((a, b) => a.snoozeUntil - b.snoozeUntil), dn = state.tasks.filter(t => t.done && matches(t));
-  if (sel && !act.some(t => t.id === sel)) sel = null;
-  $('sub').textContent = `${all.length} to do · ${nextNudgeLabel()}`;
+  if (sel && !visible().some(t => t.id === sel)) sel = null;
+  $('sub').textContent = subText();
   refreshNext();
   const scroll = body.scrollTop;
   // While searching, every section that has a match is open.
   const open = s => query || openSec[s] ? 'open' : '';
   const empty = query ? `<div class="empty"><b>No matches</b>Nothing open matches “${esc(query)}”.</div>` : `<div class="empty"><b>All clear</b>Nothing to do right now.</div>`;
-  body.innerHTML = (act.length ? `<ul id="act">${act.map(t => row(t, '')).join('')}</ul>` : (query && (snz.length || dn.length) ? '' : empty)) +
+  let main;
+  if (L === 'list') main = act.length ? `<ul id="act">${act.map(t => row(t, '')).join('')}</ul>` : (query && (snz.length || dn.length) ? '' : empty);
+  else {
+    const corner = mode === 'corner' && !query, later = laterCount();
+    targets = Object.fromEntries(gs.map(g => [g.key, g.target]));
+    // Today needs no heading (the window's title says it); nor does a corner showing a single section.
+    const html = gs.map(g => groupHtml(g, g.bare || (corner && gs.length < 2))).join('');
+    const none = L === 'days' && !query && !gs[0].tasks.length ? (corner || !later ? `<div class="empty"><b>All clear</b>Nothing ${later ? 'left for today' : 'to do right now'}.</div>` : '<div class="nil">Nothing left for today</div>') : '';
+    main = query && !act.length ? (snz.length || dn.length ? '' : empty)
+      : `<div id="act" class="groups l-${L}">${L === 'days' ? html.replace('</ul>', '</ul>' + none) : html || empty}` +
+        (corner && later ? `<button class="more" data-a="tall">+${later} on later days</button>` : '') +
+        (L === 'custom' && !corner && !query ? '<button class="more" data-a="addsec">+ Add section</button>' : '') + '</div>';
+  }
+  body.innerHTML = main +
     (snz.length ? `<div class="sec ${open('snz')}" data-s="snz"><div><button data-a="sec">Snoozed · ${snz.length}<i>›</i></button></div><ul>${snz.map(t => row(t, 'snzd')).join('')}</ul></div>` : '') +
     (dn.length ? `<div class="sec ${open('done')}" data-s="done"><div><button data-a="sec">Completed · ${dn.length}<i>›</i></button><button class="clr" data-a="clear">Clear</button></div><ul>${dn.map(t => row(t, 'done')).join('')}</ul></div>` : '');
   body.scrollTop = scroll;
   document.querySelectorAll('#tb [data-m]').forEach(b => b.classList.toggle('on', b.dataset.m === mode));
   win.className = 'win m-' + mode + (query ? ' searching' : '');
   $('bMore').classList.toggle('dot', ['available', 'ready'].includes(upd.state));
-  const ed = $('edit'); if (ed) { ed.focus(); ed.select(); }
+  showInto();
+  const ed = $('edit') || $('secEdit'); if (ed) { ed.focus(); ed.select(); }
 }
 
 async function act(op, undoText) {
@@ -154,9 +228,12 @@ function moreMenu(anchor) {
   const p = pausedUntil();
   const pause = p ? `<button data-c="resume"><b>Resume pop-ups</b><span>paused until ${esc(when(p))}</span></button>`
     : `<button data-c="p1h"><b>Pause pop-ups for 1 hour</b></button><button data-c="ptm"><b>Pause until tomorrow</b></button>`;
-  const m = openMenu((waiting ? updBtn + '<hr>' : '') + pause + `<hr><button data-c="find"><b>Search</b><span>Ctrl+F</span></button><button data-c="set"><b>Settings…</b></button>` +
+  const m = openMenu((waiting ? updBtn + '<hr>' : '') + pause + `<hr><p>Layout</p><div class="row-btns">${LAYOUTS.map(([v, l]) => `<button data-lay="${v}" class="${layout() === v ? 'on' : ''}">${l}</button>`).join('')}</div>` +
+    `<hr><button data-c="find"><b>Search</b><span>Ctrl+F</span></button><button data-c="set"><b>Settings…</b></button>` +
     (waiting ? '' : updBtn) + `<p>Sticky Reminders ${esc(upd.current || '')}</p>`, r.right - 230, r.bottom + 4);
   m.addEventListener('click', e => {
+    const lay = e.target.closest('[data-lay]')?.dataset.lay;
+    if (lay) { closeMenu(); setPref({ layout: lay }); return; }
     const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return; closeMenu();
     if (c === 'set') openSettings();
     else if (c === 'find') openSearch();
@@ -220,12 +297,17 @@ function rowMenu(id, x, y) {
   const t = state.tasks.find(t => t.id === id); if (!t) return;
   const open = !t.done && !t.snoozeUntil;
   const chosen = t.source === 'claude' && !t.colorSet ? 4 : (t.color ?? 0) % PAPER.length;
+  // Where it is filed: its day, or its section.
+  const L = layout(), at = L === 'days' ? Math.min(daysAhead(t), DAYS) : Math.max(0, sections().findIndex(x => x.id === t.section));
+  const file = !open || L === 'list' ? '' : L === 'days'
+    ? `<p>Day</p><div class="row-btns">${Array.from({ length: DAYS + 1 }, (_, n) => `<button data-day="${n}" class="${n === at ? 'on' : ''}">${dayName(n, true)}</button>`).join('')}</div>`
+    : `<p>Section</p><div class="row-btns">${sections().map((x, i) => `<button data-sec="${esc(x.id)}" class="${i === at ? 'on' : ''}">${esc(x.name)}</button>`).join('')}</div>`;
   const dueVal = t.due ? new Date(t.due - new Date(t.due).getTimezoneOffset() * 6e4).toISOString().slice(0, 16) : '';
   const m = openMenu(`<button data-c="edit"><b>Edit</b><span>E</span></button>
     <button data-c="urgent"><b>${t.urgent ? 'Not urgent' : 'Mark urgent'}</b><span>U</span></button>
     ${open ? '<button data-c="top"><b>Move to top</b><span>Alt ↑</span></button><button data-c="snooze"><b>Snooze…</b><span>S</span></button>' : '<button data-c="back"><b>Put back on the list</b></button>'}
     <hr><p>Colour</p><div class="sw">${PAPER.map((c, i) => `<button data-col="${i}" class="${i === chosen ? 'on' : ''}" style="--c:${c}" title="${COLOUR_NAMES[i]}" aria-label="${COLOUR_NAMES[i]}"></button>`).join('')}</div>
-    <p>Repeat</p><div class="row-btns">${REPEATS.map(([v, l]) => `<button data-rep="${v}" class="${(t.repeat || '') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+    ${file}<p>Repeat</p><div class="row-btns">${REPEATS.map(([v, l]) => `<button data-rep="${v}" class="${(t.repeat || '') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
     <p>Due</p><label><input type="datetime-local" id="dueT" value="${dueVal}"><button class="go" data-c="due">Set</button></label>
     ${t.due ? '<button data-c="nodue"><b>Remove due date</b></button>' : ''}
     <hr><button data-c="del" class="danger"><b>Delete</b><span>Del</span></button>`, x, y);
@@ -233,6 +315,9 @@ function rowMenu(id, x, y) {
     const col = e.target.closest('[data-col]'), rep = e.target.closest('[data-rep]');
     if (col) { closeMenu(); act({ op: 'update', id, color: +col.dataset.col }); return; }
     if (rep) { closeMenu(); act({ op: 'update', id, repeat: rep.dataset.rep || null }); return; }
+    const day = e.target.closest('[data-day]'), sec = e.target.closest('[data-sec]');
+    if (day) { closeMenu(); const n = +day.dataset.day; act({ op: 'update', id, day: n ? ymd(dayAt(n)) : null }); return; }
+    if (sec) { closeMenu(); act({ op: 'update', id, section: sec.dataset.sec }); return; }
     const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return;
     if (c === 'due') { const v = $('dueT').value; if (!v) return; closeMenu(); act({ op: 'update', id, due: v }); return; }
     closeMenu();
@@ -244,6 +329,36 @@ function rowMenu(id, x, y) {
     if (c === 'del') act({ op: 'delete', id }, 'Deleted');
     if (c === 'snooze') { const z = body.querySelector(`.row[data-id="${CSS.escape(id)}"] .zz`); if (z) snoozeMenu(id, z); }
   });
+}
+/* the user's own sections: rename, move, delete from the heading's ⋯ (or right-click) */
+function sectionMenu(id, x, y) {
+  const secs = sections(), i = secs.findIndex(s => s.id === id); if (i < 0) return;
+  const n = groups()[i].tasks.length;
+  const m = openMenu(`<button data-c="rename"><b>Rename</b></button>
+    ${i > 0 ? '<button data-c="up"><b>Move up</b></button>' : ''}${i < secs.length - 1 ? '<button data-c="down"><b>Move down</b></button>' : ''}
+    <button data-c="below"><b>Add a section below</b></button>
+    ${secs.length > 1 ? '<hr><button data-c="del" class="danger"><b>Delete section</b></button>' : ''}`, x, y);
+  m.addEventListener('click', e => {
+    const c = e.target.closest('[data-c]')?.dataset.c; if (!c) return; closeMenu();
+    const sec = { op: 'section', id };
+    if (c === 'rename') { editingSec = id; render(); }
+    if (c === 'up' || c === 'down') act({ ...sec, action: 'move', to: c });
+    if (c === 'below') addSection(id);
+    // Its notes go to the first section (the second, if this is the first); Undo brings it all back.
+    if (c === 'del') act({ ...sec, action: 'delete' }, `Deleted “${secs[i].name}”` + (n ? `; its ${n === 1 ? 'note is' : n + ' notes are'} now in “${secs[i ? 0 : 1].name}”` : ''));
+  });
+}
+function addSection(after) {
+  const names = sections().map(s => s.name.toLowerCase());
+  let name = 'New section'; for (let k = 2; names.includes(name.toLowerCase()); k++) name = 'New section ' + k;
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join('');
+  editingSec = id; // named as soon as it is there
+  act({ op: 'section', action: 'add', id, name, ...(after ? { after } : {}) });
+}
+function finishSecEdit(save) {
+  const ed = $('secEdit'); if (!ed || !editingSec) return;
+  const id = editingSec, v = ed.value.trim().replace(/\s+/g, ' '), was = sections().find(s => s.id === id)?.name; editingSec = null;
+  if (save && v && v !== was) act({ op: 'section', action: 'rename', id, name: v }); else render();
 }
 document.addEventListener('pointerdown', e => { if (menu && !menu.contains(e.target) && !e.target.closest('#bMore')) closeMenu(); });
 
@@ -263,11 +378,11 @@ function finishEdit(save) {
   if (save && title) act(urgent ? { op: 'update', id, title, urgent: true } : { op: 'update', id, title }); else render();
 }
 body.addEventListener('keydown', e => {
-  if (e.target.id !== 'edit') return;
-  if (e.key === 'Enter') { e.preventDefault(); finishEdit(true); }
-  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finishEdit(false); }
+  const done = e.target.id === 'edit' ? finishEdit : e.target.id === 'secEdit' ? finishSecEdit : null; if (!done) return;
+  if (e.key === 'Enter') { e.preventDefault(); done(true); }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
 });
-body.addEventListener('focusout', e => { if (e.target.id === 'edit') finishEdit(true); });
+body.addEventListener('focusout', e => { if (e.target.id === 'edit') finishEdit(true); if (e.target.id === 'secEdit') finishSecEdit(true); });
 body.addEventListener('dblclick', e => { const li = e.target.closest('.row'); if (li && e.target.closest('.tx b')) startEdit(li.dataset.id); });
 
 /* clicks */
@@ -282,6 +397,17 @@ body.addEventListener('click', e => {
   if (b.dataset.a === 'zz') snoozeMenu(id, b);
   if (b.dataset.a === 'sec') { const s = b.closest('.sec').dataset.s; openSec[s] = !openSec[s]; render(); }
   if (b.dataset.a === 'clear') act({ op: 'clearDone' }, 'Cleared completed');
+  // section headings
+  const key = b.closest('.grp')?.dataset.g, g = key && groups().find(g => g.key === key);
+  if (b.dataset.a === 'grp' && g) { if (g.sec) act({ op: 'section', action: 'collapse', id: key, collapsed: !g.shut }); else { shutDay[key] = !g.shut; render(); } }
+  if (b.dataset.a === 'gadd' && g) { into = g.target; showInto(); focusNew(); }
+  if (b.dataset.a === 'gmenu') { const r = b.getBoundingClientRect(); sectionMenu(key, r.right - 200, r.bottom + 4); }
+  if (b.dataset.a === 'addsec') addSection();
+  if (b.dataset.a === 'tall') api.setMode('tall');
+});
+body.addEventListener('contextmenu', e => {
+  const gh = e.target.closest('.l-custom .gh');
+  if (gh && !e.target.closest('input')) { e.preventDefault(); sectionMenu(gh.parentNode.dataset.g, e.clientX, e.clientY); }
 });
 body.addEventListener('contextmenu', e => { const li = e.target.closest('.row'); if (!li) return; e.preventDefault(); sel = li.classList.contains('done') || li.classList.contains('snzd') ? sel : li.dataset.id; rowMenu(li.dataset.id, e.clientX, e.clientY); });
 
@@ -292,23 +418,36 @@ function select(li) {
   li.classList.add('sel');
 }
 
-/* drag to reprioritise (handle, or the note itself) */
+/* drag to reprioritise (handle, or the note itself), and into another section */
 body.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
-  const li = e.target.closest('#act>.row'); if (!li || e.target.closest('button,input')) return;
+  const li = e.target.closest('#act .row'); if (!li || e.target.closest('button,input')) return;
   if (query) { select(li); return; } // a filtered list can't be reordered
-  const list = li.parentNode, r = li.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
-  let tx = 0, ty = 0, moved = false;
+  const root = $('act'), grouped = root.tagName !== 'UL', from = li.parentNode, fromNext = li.nextElementSibling;
+  const r = li.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
+  let tx = 0, ty = 0, moved = false, over = null;
   const place = ev => { const b = li.getBoundingClientRect(); tx = ev.clientX - ox - (b.left - tx); ty = ev.clientY - oy - (b.top - ty); li.style.translate = `${tx}px ${ty}px`; };
+  const capture = () => { try { li.setPointerCapture(e.pointerId); } catch {} };
   const mv = ev => {
     if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 5) return;
     // Capture only once it is a drag: capturing on press would send a click or double-click to
     // the note itself instead of the title under the pointer.
-    if (!moved) { moved = dragging = true; li.classList.add('lift'); closeMenu(); try { li.setPointerCapture(e.pointerId); } catch {} }
+    // Once it is a drag, empty sections open up as places to drop.
+    if (!moved) { moved = dragging = true; li.classList.add('lift'); root.classList.add('dragging'); closeMenu(); capture(); getSelection()?.removeAllRanges(); }
     place(ev);
-    const kids = [...list.children];
+    if (grouped) {
+      const g = [...root.querySelectorAll('.grp')].find(g => { const q = g.getBoundingClientRect(); return ev.clientY >= q.top && ev.clientY <= q.bottom; });
+      over?.classList.remove('over'); over = null;
+      // A folded section takes the drop on its heading; an open one takes the note in among its own.
+      if (g?.classList.contains('shut')) { if (g !== from.parentNode) { over = g; g.classList.add('over'); } }
+      else if (g && g.querySelector('ul') !== li.parentNode) {
+        const ul = g.querySelector('ul'), next = [...ul.children].find(s => ev.clientY < s.getBoundingClientRect().top + s.offsetHeight / 2);
+        ul.insertBefore(li, next || null); place(ev); capture();
+      }
+    }
+    const list = li.parentNode, kids = [...list.children];
     const s = kids.find(s => { if (s === li) return false; const q = s.getBoundingClientRect(); return ev.clientY > q.top && ev.clientY < q.bottom; });
-    if (s) { kids.indexOf(s) > kids.indexOf(li) ? list.insertBefore(li, s.nextSibling) : list.insertBefore(li, s); place(ev); try { li.setPointerCapture(e.pointerId); } catch {} }
+    if (s) { kids.indexOf(s) > kids.indexOf(li) ? list.insertBefore(li, s.nextSibling) : list.insertBefore(li, s); place(ev); capture(); }
     const br = body.getBoundingClientRect();
     if (ev.clientY < br.top + 24) body.scrollTop -= 8; else if (ev.clientY > br.bottom - 24) body.scrollTop += 8;
   };
@@ -316,16 +455,39 @@ body.addEventListener('pointerdown', e => {
     removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
     dragging = false;
     if (!moved) { select(li); return; }
-    li.style.translate = ''; li.classList.remove('lift');
-    const ids = [...list.children].map(x => x.dataset.id);
-    // Show the new order straight away, then save it.
-    state.tasks = [...ids.map(id => state.tasks.find(t => t.id === id)), ...state.tasks.filter(t => !ids.includes(t.id))];
-    render(); act({ op: 'reorder', ids });
+    li.style.translate = ''; li.classList.remove('lift'); root.classList.remove('dragging'); over?.classList.remove('over');
+    if (!grouped) {
+      const ids = [...from.children].map(x => x.dataset.id);
+      // Show the new order straight away, then save it.
+      state.tasks = [...ids.map(id => state.tasks.find(t => t.id === id)), ...state.tasks.filter(t => !ids.includes(t.id))];
+      render(); act({ op: 'reorder', ids }); return;
+    }
+    const id = li.dataset.id, t = state.tasks.find(x => x.id === id), g = over || li.closest('.grp'), same = g === from.parentNode;
+    if (same && li.nextElementSibling === fromNext) { render(); return; } // put back where it was
+    // Into another section: it takes that section's day or heading. It lands beside the note it was dropped next to.
+    const op = { op: 'place', id, ...(same ? {} : targets[g.dataset.g]) };
+    const next = !over && li.nextElementSibling, prev = !over && li.previousElementSibling;
+    if (next) op.before = next.dataset.id; else if (prev) op.after = prev.dataset.id;
+    // Show it straight away, then save it.
+    if ('day' in op) t.day = op.day; if ('section' in op) t.section = op.section;
+    const rest = state.tasks.filter(x => x !== t), j = rest.findIndex(x => x.id === (op.before || op.after));
+    if (j > -1) { rest.splice(j + (op.before ? 0 : 1), 0, t); state.tasks = rest; }
+    render(); act(op);
   };
   // On the window, not the note: moving the note in the list drops its pointer capture,
   // and a quick drag would then leave it behind.
   addEventListener('pointermove', mv); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 });
+// Alt+↑/↓: one place up or down; in a sectioned layout, past the edge of a section means into the next one.
+function shift(id, d) {
+  if (layout() === 'list') { act({ op: 'move', id, to: d > 0 ? 'down' : 'up' }); return; }
+  const gs = (mode === 'corner' ? shown() : groups()).filter(g => !g.shut), gi = gs.findIndex(g => g.tasks.some(t => t.id === id)); if (gi < 0) return;
+  const ts = gs[gi].tasks, n = ts[ts.findIndex(t => t.id === id) + d], to = gs[gi + d];
+  if (n) { act({ op: 'place', id, [d > 0 ? 'after' : 'before']: n.id }); return; }
+  if (!to) return;
+  const edge = d > 0 ? to.tasks[0] : to.tasks[to.tasks.length - 1];
+  act({ op: 'place', id, ...to.target, ...(edge ? { [d > 0 ? 'before' : 'after']: edge.id } : {}) });
+}
 
 /* new reminder */
 // "call the bank at 3pm": the hint shows what the time was read as; clicking it keeps the words as typed.
@@ -335,7 +497,7 @@ async function preview() {
   if (!v || keepWords) { chip.hidden = true; return; }
   const p = await api.preview(v);
   if (seq !== previewSeq || !p) return;
-  const parts = [p.at && '⏰ ' + when(p.at), p.due && 'Due ' + when(p.due), p.repeat && '↻ ' + REPEAT_LABEL[p.repeat]].filter(Boolean);
+  const parts = [p.at && '⏰ ' + when(p.at), p.day && '📅 ' + (daysTo(p.day) < DAYS ? dayName(daysTo(p.day)) : dayDate(daysTo(p.day))), p.due && 'Due ' + when(p.due), p.repeat && '↻ ' + REPEAT_LABEL[p.repeat]].filter(Boolean);
   chip.hidden = !parts.length;
   chip.textContent = parts.join(' · ');
 }
@@ -348,8 +510,18 @@ $('f').addEventListener('submit', e => {
   if (!v) return;
   $('inp').value = ''; $('when').hidden = true;
   const parse = !keepWords; keepWords = false;
-  act({ op: 'add', task: { title: v, urgent }, parse });
+  act({ op: 'add', task: { title: v, urgent, ...(showInto() ? into : {}) }, parse });
 });
+// Where the box is aimed (the + on a section's heading): shown in the box; click it to clear. Returns whether it is aimed.
+function showInto() {
+  const L = layout(), chip = $('into');
+  const label = !into ? '' : L === 'days' && into.day && daysTo(into.day) ? (daysTo(into.day) < DAYS ? dayName(daysTo(into.day)) : dayDate(daysTo(into.day)))
+    : L === 'custom' && into.section ? sections().find(s => s.id === into.section)?.name || '' : '';
+  if (!label) into = null;
+  chip.hidden = !label; chip.textContent = label;
+  return !!label;
+}
+$('into').onclick = () => { into = null; showInto(); $('inp').focus(); };
 function focusNew() { $('inp').focus(); }
 $('bAdd').onclick = focusNew;
 $('bHide').onclick = () => api.hide();
@@ -381,14 +553,14 @@ document.addEventListener('keydown', e => {
     if (inInput) { e.target.blur(); return; }
     api.hide(); return;
   }
-  if (e.target.id === 'search' && (k === 'arrowdown' || k === 'enter')) { e.preventDefault(); e.target.blur(); const a = active().filter(matches); if (a.length) { sel = a[0].id; render(); } return; }
+  if (e.target.id === 'search' && (k === 'arrowdown' || k === 'enter')) { e.preventDefault(); e.target.blur(); const a = visible(); if (a.length) { sel = a[0].id; render(); } return; }
   if (inInput || menu || !$('settings').hidden) return;
-  const a = active().filter(matches), i = a.findIndex(t => t.id === sel);
+  const a = visible(), i = a.findIndex(t => t.id === sel);
   if (k === 'n' || (e.ctrlKey && k === 'n')) { e.preventDefault(); focusNew(); return; }
   if (k === 'arrowdown' || k === 'arrowup') {
     e.preventDefault(); if (!a.length) return;
     const d = k === 'arrowdown' ? 1 : -1;
-    if (e.altKey && i > -1 && !query) { act({ op: 'move', id: sel, to: d > 0 ? 'down' : 'up' }); return; }
+    if (e.altKey && i > -1 && !query) { shift(sel, d); return; }
     sel = a[Math.max(0, Math.min(a.length - 1, i < 0 ? 0 : i + d))].id; render();
     body.querySelector('.row.sel')?.scrollIntoView({ block: 'nearest' }); return;
   }
@@ -415,6 +587,8 @@ function fillSettings() {
   $('fHours').hidden = ['daily', 'off'].includes($('sInt').value);
   $('sWeekends').checked = !!p.weekends; $('sSound').checked = !!p.sound; $('sOnTop').checked = !!p.onTop; $('sSnap').checked = p.snap !== false; $('sClear').checked = p.autoClear !== false; $('sTaskbar').checked = !!p.taskbar;
   $('sVer').textContent = 'Sticky Reminders ' + (upd.current || '');
+  $('sLayout').value = layout();
+  $('sLayoutHint').textContent = { list: 'Everything in one list, in the order you drag it into.', days: 'Today first, then tomorrow and the days after. Drag a note to another day, or type “thursday” after it. The count is what is left for today.', custom: 'Your own headings. Use the ⋯ on a heading to rename, move or delete it, and drag notes between them.' }[layout()];
   refreshNext();
 }
 async function openSettings() { closeMenu(); $('settings').hidden = false; fillSettings(); $('sAuto').checked = await api.autostart(); $('sInt').focus(); }
@@ -425,17 +599,19 @@ $('sDaily').addEventListener('change', e => { if (e.target.value) setPref({ dail
 $('sStart').addEventListener('change', e => { const v = +e.target.value; setPref({ startHour: v, endHour: Math.max(v, +$('sEnd').value) }); });
 $('sEnd').addEventListener('change', e => { const v = +e.target.value; setPref({ endHour: v, startHour: Math.min(v, +$('sStart').value) }); });
 [['sWeekends', 'weekends'], ['sSound', 'sound'], ['sOnTop', 'onTop'], ['sSnap', 'snap'], ['sClear', 'autoClear'], ['sTaskbar', 'taskbar'], ['sAuto', 'autostart']].forEach(([id, key]) => $(id).addEventListener('change', e => setPref({ [key]: e.target.checked })));
+$('sLayout').addEventListener('change', e => setPref({ layout: e.target.value }));
 $('sDone').onclick = closeSettings;
 $('sUpd').onclick = () => { closeSettings(); api.checkUpdates(); };
 api.on('open-settings', openSettings);
 
 /* from the main process */
-api.on('state', s => { state = s; if (!dragging && !editing) render(); if (!$('settings').hidden) fillSettings(); });
+// (A section being renamed is left alone too, once its box is on screen.)
+api.on('state', s => { state = s; if (!dragging && !editing && !(editingSec && $('secEdit'))) render(); if (!$('settings').hidden) fillSettings(); });
 api.on('mode', m => { mode = m; render(); });
 api.on('focus-new', focusNew);
 api.on('nudge', n => { banner(n.text); if (n.sound && state.prefs.sound) chime(); });
 api.on('ask', q => banner(q.text, { label: q.label, fn: () => call(q.action) }, true));
-setInterval(() => { if (!dragging && !editing && !menu) render(); }, 60000); // keep "next nudge" fresh
+setInterval(() => { if (!dragging && !editing && !menu && !(editingSec && $('secEdit'))) render(); }, 60000); // keep "next nudge" fresh, and move on at midnight
 
 // The app hands the page its data as it creates the window (no waiting to ask for it);
 // asking is the fallback.

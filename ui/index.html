@@ -39,6 +39,14 @@
   <label class="fld" id="fDaily">At <input type="time" id="sDaily"></label>
   <div class="fld" id="fHours">Between <select id="sStart"></select> and <select id="sEnd"></select></div>
   <p class="hint" id="sNext"></p>
+  <h3>Layout</h3>
+  <label class="fld">Show reminders
+   <select id="sLayout">
+    <option value="list">In one list</option>
+    <option value="days">By day (Today, Tomorrow, …)</option>
+    <option value="custom">In my own sections</option>
+   </select></label>
+  <p class="hint" id="sLayoutHint"></p>
   <h3>Options</h3>
   <label class="tg"><span>Include weekends</span><input type="checkbox" id="sWeekends"></label>
   <label class="tg"><span>Chime when it pops up</span><input type="checkbox" id="sSound"></label>
@@ -52,6 +60,7 @@
  </section>
  <form id="f" autocomplete="off">
   <span class="chk"></span>
+  <button type="button" class="into" id="into" hidden title="New reminders go here. Click to clear."></button>
   <input id="inp" placeholder="New reminder: “call the bank at 3pm”, “!urgent”" aria-label="New reminder" maxlength="300">
   <button type="button" class="when" id="when" hidden title="Click to keep the words as typed"></button>
  </form>

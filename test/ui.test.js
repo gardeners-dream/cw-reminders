@@ -24,19 +24,33 @@ function fakeApp() {
   const push = (name, data) => window.__sr(name, data === undefined ? null : JSON.parse(JSON.stringify(data)));
   const find = id => state.tasks.find(t => t.id === id);
   function apply(op) {
-    if (op.op === 'undo') { if (!undo.length) return { ok: false, error: 'Nothing to undo' }; state.tasks = undo.pop(); return { ok: true }; }
-    if (op.op !== 'prefs') undo.push(JSON.parse(JSON.stringify(state.tasks)));
+    if (op.op === 'undo') { if (!undo.length) return { ok: false, error: 'Nothing to undo' }; [state.tasks, state.prefs.sections] = undo.pop(); return { ok: true }; }
+    if (op.op !== 'prefs') undo.push(JSON.parse(JSON.stringify([state.tasks, state.prefs.sections || null])));
+    const file = (t, from) => { for (const k of ['day', 'section']) if (k in from) { if (from[k] == null) delete t[k]; else t[k] = from[k]; } };
     const t = op.id && find(op.id);
-    if (op.op === 'add') { if (!op.task.title) return { ok: false, error: 'A reminder needs a title' }; state.tasks.push(task(Math.random().toString(16).slice(2, 10), op.task.title, { urgent: !!op.task.urgent })); }
+    if (op.op === 'add') { if (!op.task.title) return { ok: false, error: 'A reminder needs a title' }; const n = task(Math.random().toString(16).slice(2, 10), op.task.title, { urgent: !!op.task.urgent }); file(n, op.task); state.tasks.push(n); }
     else if (op.op === 'complete') { t.done = op.done !== false; t.doneAt = now; }
     else if (op.op === 'snooze') { t.snoozeUntil = now + 86400e3; }
     else if (op.op === 'unsnooze') { t.snoozeUntil = null; }
-    else if (op.op === 'update') { for (const k of ['title', 'urgent', 'color', 'due', 'repeat']) if (op[k] !== undefined) t[k] = op[k]; if (op.color !== undefined) t.colorSet = true; if (typeof op.due === 'string') t.due = Date.parse(op.due); }
+    else if (op.op === 'update') { for (const k of ['title', 'urgent', 'color', 'due', 'repeat']) if (op[k] !== undefined) t[k] = op[k]; if (op.color !== undefined) t.colorSet = true; if (typeof op.due === 'string') t.due = Date.parse(op.due); file(t, op); }
+    else if (op.op === 'place') {
+      file(t, op);
+      const other = op.before || op.after, rest = state.tasks.filter(x => x !== t), j = rest.findIndex(x => x.id === other);
+      if (j > -1) { rest.splice(j + (op.before ? 0 : 1), 0, t); state.tasks = rest; }
+    }
+    else if (op.op === 'section') {
+      const S = state.prefs.sections, i = S.findIndex(x => x.id === op.id);
+      if (op.action === 'add') S.splice(op.after ? S.findIndex(x => x.id === op.after) + 1 : S.length, 0, { id: op.id, name: op.name });
+      else if (op.action === 'rename') S[i].name = op.name;
+      else if (op.action === 'collapse') S[i].collapsed = op.collapsed;
+      else if (op.action === 'move') { const [x] = S.splice(i, 1); S.splice(i + (op.to === 'up' ? -1 : 1), 0, x); }
+      else if (op.action === 'delete') { S.splice(i, 1); state.tasks.forEach(x => { if (x.section === op.id) delete x.section; }); }
+    }
     else if (op.op === 'delete') { state.tasks = state.tasks.filter(x => x !== t); }
     else if (op.op === 'reorder') { state.tasks = [...op.ids.map(find), ...state.tasks.filter(x => !op.ids.includes(x.id))]; }
     else if (op.op === 'move') { state.tasks = [t, ...state.tasks.filter(x => x !== t)]; }
     else if (op.op === 'clearDone') { state.tasks = state.tasks.filter(x => !x.done); }
-    else if (op.op === 'prefs') { Object.assign(state.prefs, op.prefs); }
+    else if (op.op === 'prefs') { Object.assign(state.prefs, op.prefs); if (state.prefs.layout === 'custom' && !state.prefs.sections) state.prefs.sections = [{ id: 'sec0todo', name: 'To do' }]; }
     return { ok: true };
   }
   const update = { state: 'idle', version: null, percent: 0, current: '2.0.0', supported: true };
@@ -49,6 +63,7 @@ function fakeApp() {
       if (cmd === 'set_mode') { state.prefs.mode = args.mode; setTimeout(() => push('mode', args.mode)); }
       if (cmd === 'next_nudge') return state.prefs.nudges ? now + 1800e3 : null;
       if (cmd === 'autostart') return true;
+      if (cmd === 'parse_preview' && state.prefs.layout === 'days' && / tomorrow$/.test(args.text)) { const d = new Date(now + 864e5); return { title: 'x', at: null, due: null, repeat: null, day: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }; }
       if (cmd === 'parse_preview') { const m = /^(.*) at 3pm$/.exec(args.text); return m ? { title: m[1], at: now + 3600e3, due: null, repeat: null } : / every day$/.test(args.text) ? { title: 'x', at: null, due: null, repeat: 'daily' } : { title: args.text, at: null, due: null, repeat: null }; }
       if (cmd === 'pause') { state.prefs.pausedUntil = args.until ? now + 3600e3 : null; setTimeout(() => push('state', state)); }
       return null;
@@ -380,6 +395,263 @@ function fakeApp() {
   assert.strictEqual(await page.$eval('#sTaskbar', e => e.checked), false);
   await page.click('label:has(#sTaskbar)');
   assert.deepStrictEqual((await calls('act')).pop(), { op: { op: 'prefs', prefs: { taskbar: true } } });
+
+  await page.click('#sDone');
+
+  /* ---------- layouts: one list, by day, own sections ---------- */
+  const shot = async (name, still) => { if (process.env.SHOTS) { if (!still) await page.mouse.move(5, 5); await page.waitForTimeout(250); await page.screenshot({ path: path.join(process.env.SHOTS, name + '.png') }); } };
+  const ymd = n => { const d = new Date(); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const weekend = n => [0, 6].includes(new Date(Date.now() + n * 864e5).getDay());
+  const longDay = n => new Date(Date.now() + n * 864e5).toLocaleDateString('en-GB', { weekday: 'long' });
+  const seed = (tasks, prefs) => page.evaluate(([tasks, prefs]) => {
+    const f = window.__fake, now = Date.now();
+    f.state.tasks = tasks.map(([id, title, extra]) => ({ id, title, note: '', urgent: false, source: 'me', color: 0, created: now, done: false, snoozeUntil: null, ...extra }));
+    Object.assign(f.state.prefs, { weekends: false, nudges: true, pausedUntil: null }, prefs); f.push('state', f.state);
+  }, [tasks, prefs]);
+  const base = [['n1', 'Water the ferns', { color: 0 }], ['n2', 'Order compost', { color: 1, note: 'Peat-free' }], ['n3', 'Ring the nursery', { color: 2, urgent: true }], ['n4', 'Price up the hanging baskets', { color: 3 }],
+    ['n5', 'Stock report', { color: 1, repeat: 'weekly' }], ['n6', 'Reply to Claude about the catalogue', { source: 'claude' }], ['z1', 'Waiting on the grower', { snoozeUntil: Date.now() + 5 * 3600e3 }], ['x1', 'Posted the samples', { done: true, doneAt: Date.now() - 3600e3 }]];
+  const ids = () => page.$$eval('#act .row', e => e.map(x => x.dataset.id));
+  const inGroup = key => page.$$eval(`.grp[data-g="${key}"] .row`, e => e.map(x => x.dataset.id));
+  const heads = () => page.$$eval('.grp', e => e.filter(g => g.querySelector('.gh') && getComputedStyle(g).display !== 'none').map(g => g.querySelector('.gh b, .gh input')?.textContent));
+  const centre = async sel => { const b = await (await page.$(sel)).boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+  // Press on a note, move onto something else (in real steps, as a hand does) and let go.
+  const drag = async (id, toSel, during) => {
+    const [x, y] = await centre(`#act .row[data-id=${id}] .grip`);
+    await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x, y + 12, { steps: 3 });
+    // Aimed once the drag has opened the empty sections; and again for a section, since those below move up as the note leaves its own.
+    for (let k = 0; k < (/ ul$/.test(toSel) ? 2 : 1); k++) { const [tx, ty] = await centre(toSel); await page.mouse.move(tx, ty, { steps: 8 }); }
+    if (during) await during();
+    await page.mouse.up(); await settle();
+  };
+  await seed(base, { layout: undefined, sections: undefined, mode: 'tall' });
+  await push('mode', 'tall');
+  assert.deepStrictEqual(await ids(), ['n1', 'n2', 'n3', 'n4', 'n5', 'n6']);
+  assert.strictEqual(await page.$eval('#act', e => e.tagName), 'UL');
+  await shot('list-tall');
+
+  // By day, from the ⋯ menu: Today first with no heading of its own, then tomorrow and the days after
+  await page.click('#bMore');
+  assert.deepStrictEqual(await page.$$eval('.menu [data-lay]', e => e.map(x => x.textContent + (x.classList.contains('on') ? '*' : ''))), ['One list*', 'By day', 'Sections']);
+  await page.click('.menu [data-lay=days]');
+  assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { layout: 'days' } });
+  await page.waitForSelector('#act.l-days');
+  assert.deepStrictEqual(await inGroup('d0'), ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'], 'everything starts in Today, in the same order');
+  assert.strictEqual(await page.$('.grp[data-g=d0] .gh'), null);
+  const days = [1, 2, 3, 4, 5, 6].filter(n => n === 1 || !weekend(n));
+  assert.deepStrictEqual(await heads(), days.map(n => n === 1 ? 'Tomorrow' : longDay(n)), 'empty weekend days and Later stay out of the way');
+  assert.match(await page.textContent('#sub'), /^6 to do today · /);
+  assert.ok(await page.isVisible('.sec[data-s=snz]') && await page.isVisible('.sec[data-s=done]'), 'Snoozed and Completed are still there');
+  // filed days: tomorrow, far off (Later, with its date), a day gone by (Today), and an overdue one (Today whatever its day)
+  await seed([...base.slice(0, 2), ['n3', 'Ring the nursery', { color: 2, urgent: true, day: ymd(1) }], ['n4', 'Price up the hanging baskets', { color: 3, day: ymd(1) }],
+    ['n5', 'Stock report', { color: 1, repeat: 'weekly', day: ymd(-3) }], ['n6', 'Reply to Claude about the catalogue', { source: 'claude', day: ymd(30) }],
+    ['n7', 'VAT return', { day: ymd(2), due: Date.now() - 60e3 }], ...base.slice(6)], {});
+  assert.deepStrictEqual([await inGroup('d0'), await inGroup('d1'), await inGroup('d7')], [['n1', 'n2', 'n5', 'n7'], ['n3', 'n4'], ['n6']]);
+  assert.match(await page.textContent('#sub'), /^4 to do today, 3 later · /);
+  assert.match(await page.textContent('.grp[data-g=d1] [data-a=grp]'), /^›Tomorrow\d+ \w+2$/);
+  assert.match(await page.textContent('.row[data-id=n6] .m'), /via Claude · \w+ \d+ \w+$/);
+  assert.deepStrictEqual((await heads()).slice(-1), ['Later']);
+  await shot('days-tall');
+  // drag a note from Today onto tomorrow's heading: it goes to the top of tomorrow
+  await drag('n2', '.grp[data-g=d1] .gh b');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n2', day: ymd(1), before: 'n3' });
+  assert.deepStrictEqual([await inGroup('d0'), await inGroup('d1')], [['n1', 'n5', 'n7'], ['n2', 'n3', 'n4']]);
+  // ... reorder inside a day: only the place changes
+  await drag('n2', '.row[data-id=n4] .tx');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n2', after: 'n4' });
+  // ... onto an empty day: it opens as a place to drop while a note is being dragged
+  const emptyDay = [2, 3, 4, 5, 6].find(n => !weekend(n));
+  assert.strictEqual(await page.isVisible(`.grp[data-g=d${emptyDay}] ul`), false, 'an empty day is one line');
+  assert.ok((await (await page.$(`.grp[data-g=d${emptyDay}]`)).boundingBox()).height < 30);
+  await drag('n1', `.grp[data-g=d${emptyDay}] ul`, async () => {
+    assert.ok(await page.isVisible(`.grp[data-g=d${emptyDay}] ul`));
+    assert.strictEqual(await page.$$eval('.grp', e => e.filter(g => getComputedStyle(g).display === 'none').length), 0, 'every day shows while dragging');
+    await shot('days-dragging', true);
+  });
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n1', day: ymd(emptyDay) });
+  assert.deepStrictEqual(await inGroup('d' + emptyDay), ['n1']);
+  // ... and back to Today clears the day
+  await drag('n1', '.row[data-id=n5] .tx');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n1', day: null, before: 'n5' });
+  // a drag that ends where it began changes nothing
+  const opsBefore = (await calls('act')).length;
+  await drag('n5', '.row[data-id=n5] .tx');
+  assert.strictEqual((await calls('act')).length, opsBefore);
+  // right-click: the day can be picked without dragging
+  await page.click('#act .row[data-id=n4] .tx', { button: 'right' });
+  assert.deepStrictEqual(await page.$$eval('.menu [data-day]', e => e.map(x => x.classList.contains('on'))), [false, true, false, false, false, false, false, false]);
+  assert.strictEqual(await page.textContent('.menu [data-day="7"]'), 'Later');
+  await page.click('.menu [data-day="0"]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'n4', day: null });
+  await settle();
+  await page.click('#act .row[data-id=n4] .tx', { button: 'right' }); await page.click('.menu [data-day="1"]');
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'n4', day: ymd(1) });
+  await settle();
+  // keyboard: arrows walk every day in the order shown; Alt+arrows cross from one day into the next
+  assert.deepStrictEqual(await ids(), ['n1', 'n5', 'n7', 'n3', 'n4', 'n2', 'n6']);
+  await page.click('.hd h1 small');
+  for (let k = 0; k < 8; k++) await page.keyboard.press('ArrowUp');
+  for (let k = 0; k < 3; k++) await page.keyboard.press('ArrowDown');
+  assert.strictEqual(await page.$eval('.row.sel', e => e.dataset.id), 'n3');
+  await page.keyboard.press('Alt+ArrowUp');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n3', day: null, after: 'n7' });
+  await settle();
+  await page.keyboard.press('Alt+ArrowUp');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n3', before: 'n7' });
+  await settle();
+  // fold a day away: its notes are out of the arrow keys' way too
+  await page.click('.grp[data-g=d1] [data-a=grp]');
+  assert.strictEqual(await page.isVisible('.grp[data-g=d1] ul'), false);
+  assert.deepStrictEqual(await ids().then(a => a.length), 7);
+  await page.click('.hd h1 small');
+  for (let k = 0; k < 9; k++) await page.keyboard.press('ArrowDown');
+  assert.strictEqual(await page.$eval('.row.sel', e => e.dataset.id), 'n6');
+  // ... a note dropped on a folded day's heading goes into it
+  await drag('n1', '.grp[data-g=d1] .gh b', async () => assert.ok(await page.$eval('.grp[data-g=d1]', e => e.classList.contains('over'))));
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n1', day: ymd(1) });
+  await page.click('.grp[data-g=d1] [data-a=grp]');
+  assert.deepStrictEqual((await inGroup('d1')).sort(), ['n1', 'n2', 'n4']);
+  // the + on a day aims the box at it; words typed win in the app; the label clears it
+  await page.click('.grp[data-g=d1] [data-a=gadd]');
+  assert.strictEqual(await page.textContent('#into'), 'Tomorrow');
+  assert.strictEqual(await page.evaluate(() => document.activeElement.id), 'inp');
+  await page.keyboard.type('Buy string'); await page.keyboard.press('Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Buy string', urgent: false, day: ymd(1) }, parse: true });
+  await page.waitForFunction(() => document.querySelector('.grp[data-g=d1]').textContent.includes('Buy string'));
+  await page.click('#into');
+  assert.ok(await page.isHidden('#into'));
+  await page.fill('#inp', 'Plain note'); await page.press('#inp', 'Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Plain note', urgent: false }, parse: true });
+  // a day typed after a note: the hint says where it will be filed
+  await page.fill('#inp', 'Ring Sam tomorrow');
+  await page.waitForFunction(() => document.querySelector('#when').textContent === '📅 Tomorrow');
+  await page.fill('#inp', ''); await settle();
+  // search looks in every day and hides the days with no match
+  await page.keyboard.press('Control+f'); await page.keyboard.type('string');
+  assert.deepStrictEqual([await titles(), await heads()], [['Buy string'], ['Tomorrow']]);
+  await page.press('#search', 'Escape');
+  // corner: today's notes only, no headings, and one quiet line for the rest
+  await page.setViewportSize({ width: 607, height: 341 });
+  await push('mode', 'corner');
+  await page.waitForFunction(() => document.querySelector('#win').classList.contains('m-corner'));
+  assert.deepStrictEqual(await heads(), []);
+  assert.deepStrictEqual((await ids()).slice(0, 3).sort(), ['n3', 'n5', 'n7']);
+  assert.strictEqual((await ids()).length, 4, 'the three for today and the plain note');
+  assert.strictEqual(await page.textContent('.more'), '+5 on later days');
+  await shot('days-corner');
+  await page.click('.more');
+  assert.deepStrictEqual((await calls('set_mode')).pop(), { mode: 'tall' });
+  await page.waitForFunction(() => document.querySelector('#win').classList.contains('m-tall'));
+  await push('mode', 'corner');
+  // nothing left for today: says so, and still points at the rest
+  await seed([['n3', 'Ring the nursery', { day: ymd(1) }]], {});
+  assert.match(await page.textContent('#body'), /All clear.*Nothing left for today.*\+1 on later days/);
+  assert.match(await page.textContent('#sub'), /^0 to do today, 1 later · /);
+  await page.setViewportSize({ width: 607, height: 1000 });
+  await push('mode', 'tall');
+  assert.strictEqual(await page.textContent('.nil'), 'Nothing left for today');
+
+  // Own sections, from Settings: one section to start with, holding everything in the same order
+  await seed(base, {});
+  await push('open-settings');
+  assert.strictEqual(await page.inputValue('#sLayout'), 'days');
+  await page.selectOption('#sLayout', 'custom');
+  assert.deepStrictEqual(await lastOp(), { op: 'prefs', prefs: { layout: 'custom' } });
+  await page.waitForFunction(() => /^Your own headings/.test(document.querySelector('#sLayoutHint').textContent));
+  await page.click('#sDone');
+  assert.deepStrictEqual([await heads(), await inGroup('sec0todo')], [['To do'], ['n1', 'n2', 'n3', 'n4', 'n5', 'n6']]);
+  assert.match(await page.textContent('#sub'), /^6 to do · /);
+  // add a section: it is there straight away with its name ready to type over
+  await page.click('[data-a=addsec]');
+  await page.waitForSelector('#secEdit');
+  let added = await lastOp();
+  assert.deepStrictEqual({ ...added, id: '' }, { op: 'section', action: 'add', id: '', name: 'New section' });
+  assert.match(added.id, /^[0-9a-f]{8}$/);
+  assert.strictEqual(await page.evaluate(() => document.activeElement.id), 'secEdit');
+  await push('state', await page.evaluate(() => window.__fake.state)); // a change from elsewhere doesn't take the box away
+  await page.keyboard.type('Garden  show'); await page.keyboard.press('Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'section', action: 'rename', id: added.id, name: 'Garden show' });
+  await page.waitForFunction(() => [...document.querySelectorAll('.gh b')].some(b => b.textContent === 'Garden show'));
+  const garden = added.id;
+  await page.click('[data-a=addsec]'); await page.waitForSelector('#secEdit');
+  const office = (await lastOp()).id;
+  await page.keyboard.type('Office'); await page.keyboard.press('Enter'); await settle();
+  assert.deepStrictEqual(await heads(), ['To do', 'Garden show', 'Office']);
+  // drag notes into them
+  await drag('n2', `.grp[data-g="${garden}"] ul`);
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n2', section: garden });
+  await drag('n4', '.row[data-id=n2] .tx');
+  const dropped = await lastOp();
+  assert.deepStrictEqual({ op: dropped.op, id: dropped.id, section: dropped.section, beside: dropped.before || dropped.after }, { op: 'place', id: 'n4', section: garden, beside: 'n2' });
+  // right-click a note: its section can be picked
+  await page.click('#act .row[data-id=n6] .tx', { button: 'right' });
+  assert.deepStrictEqual(await page.$$eval('.menu [data-sec]', e => e.map(x => x.textContent + (x.classList.contains('on') ? '*' : ''))), ['To do*', 'Garden show', 'Office']);
+  await page.click(`.menu [data-sec="${office}"]`);
+  assert.deepStrictEqual(await lastOp(), { op: 'update', id: 'n6', section: office });
+  await settle();
+  assert.deepStrictEqual([await inGroup('sec0todo'), (await inGroup(garden)).sort(), await inGroup(office)], [['n1', 'n3', 'n5'], ['n2', 'n4'], ['n6']]);
+  await shot('sections-tall');
+  // the + on a heading aims the box at that section
+  await page.click(`.grp[data-g="${office}"] [data-a=gadd]`);
+  assert.strictEqual(await page.textContent('#into'), 'Office');
+  await page.keyboard.type('Order toner'); await page.keyboard.press('Enter');
+  assert.deepStrictEqual(await lastOp(), { op: 'add', task: { title: 'Order toner', urgent: false, section: office }, parse: true });
+  await settle();
+  // a heading's ⋯ (or a right-click on it): rename, move, add below, delete
+  await page.click(`.grp[data-g="${office}"] [data-a=gmenu]`);
+  assert.deepStrictEqual(await page.$$eval('.menu button b', e => e.map(x => x.textContent)), ['Rename', 'Move up', 'Add a section below', 'Delete section']);
+  await page.click('.menu [data-c=up]');
+  assert.deepStrictEqual(await lastOp(), { op: 'section', id: office, action: 'move', to: 'up' });
+  await settle();
+  assert.deepStrictEqual(await heads(), ['To do', 'Office', 'Garden show']);
+  await page.click('.grp[data-g=sec0todo] .gh b', { button: 'right' });
+  assert.deepStrictEqual(await page.$$eval('.menu button b', e => e.map(x => x.textContent)), ['Rename', 'Move down', 'Add a section below', 'Delete section']);
+  await page.click('.menu [data-c=rename]');
+  await page.fill('#secEdit', 'Today’s jobs'); await page.press('#secEdit', 'Escape'); // Esc leaves the name alone
+  assert.deepStrictEqual(await heads(), ['To do', 'Office', 'Garden show']);
+  // fold a section away (saved, unlike a day), and drop a note on its heading
+  await page.click(`.grp[data-g="${garden}"] [data-a=grp]`);
+  assert.deepStrictEqual(await lastOp(), { op: 'section', action: 'collapse', id: garden, collapsed: true });
+  await settle();
+  assert.strictEqual(await page.isVisible(`.grp[data-g="${garden}"] ul`), false);
+  await drag('n1', `.grp[data-g="${garden}"] .gh b`);
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n1', section: garden });
+  await page.click(`.grp[data-g="${garden}"] [data-a=grp]`); await settle();
+  // keyboard: Alt+Down at the foot of a section goes into the next one
+  await page.click('.hd h1 small');
+  for (let k = 0; k < 9; k++) await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowDown');
+  assert.strictEqual(await page.$eval('.row.sel', e => e.dataset.id), 'n5');
+  await page.keyboard.press('Alt+ArrowDown');
+  assert.deepStrictEqual(await lastOp(), { op: 'place', id: 'n5', section: office, before: 'n6' });
+  await settle();
+  // corner: thin headings only for sections with something in them; no "Add section"
+  await page.setViewportSize({ width: 607, height: 341 });
+  await push('mode', 'corner');
+  await page.waitForFunction(() => document.querySelector('#win').classList.contains('m-corner'));
+  assert.deepStrictEqual(await heads(), ['To do', 'Office', 'Garden show']);
+  assert.strictEqual(await page.$('[data-a=addsec]'), null);
+  assert.strictEqual(await page.isVisible('.gh .gb'), false);
+  await shot('sections-corner');
+  await page.setViewportSize({ width: 607, height: 1000 });
+  await push('mode', 'tall');
+  await page.waitForFunction(() => document.querySelector('#win').classList.contains('m-tall'));
+  // delete a section: its notes go to the first one, and Undo brings the section and its notes back
+  const gardenNotes = await inGroup(garden);
+  await page.click(`.grp[data-g="${garden}"] [data-a=gmenu]`); await page.click('.menu [data-c=del]');
+  assert.deepStrictEqual(await lastOp(), { op: 'section', id: garden, action: 'delete' });
+  await page.waitForFunction(() => /^Deleted “Garden show”; its 3 notes are now in “To do”$/.test(document.querySelector('#bannerText').textContent));
+  await settle();
+  assert.deepStrictEqual(await heads(), ['To do', 'Office']);
+  assert.strictEqual((await inGroup('sec0todo')).length, 1 + gardenNotes.length);
+  await page.click('#bannerAct'); await settle();
+  assert.deepStrictEqual([await heads(), await inGroup(garden)], [['To do', 'Office', 'Garden show'], gardenNotes]);
+  // back to one list: the one order, with everything in it
+  const order = await ids();
+  await page.click('#bMore'); await page.click('.menu [data-lay=list]');
+  await page.waitForSelector('ul#act');
+  assert.deepStrictEqual((await ids()).slice().sort(), order.slice().sort());
+  assert.deepStrictEqual(await ids(), await page.evaluate(() => window.__fake.state.tasks.filter(t => !t.done && !t.snoozeUntil).map(t => t.id)));
+  assert.deepStrictEqual(await heads(), []);
 
   assert.deepStrictEqual(errors, []);
   await browser.close(); server.close();
