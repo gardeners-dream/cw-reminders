@@ -16,6 +16,9 @@ pub struct Parsed {
     pub due: Option<i64>,
     /// "daily", "weekdays", "weekly" or "monthly".
     pub repeat: Option<&'static str>,
+    /// In the Days layout, a day with no time ("thursday") files the note under that day
+    /// ("2026-12-17") instead of hiding it until then.
+    pub day: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -334,9 +337,45 @@ pub fn parse(text: &str, prefs: &Prefs, now: i64) -> Parsed {
     if title.is_empty() || end == orig.len() {
         return Parsed { title: text.trim().to_string(), ..Parsed::default() };
     }
+    if let (Some(d), None, None, false, None, "days") = (spec.day, spec.time, spec.rel_ms, spec.by, spec.repeat, prefs.layout()) {
+        let day = Some(day_date(d, now).format("%Y-%m-%d").to_string());
+        return Parsed { title, day, ..Parsed::default() };
+    }
     let when = resolve(&spec, prefs, now);
     let (at, due) = if spec.by { (None, when) } else { (when, None) };
-    Parsed { title, at, due, repeat: spec.repeat }
+    Parsed { title, at, due, repeat: spec.repeat, day: None }
+}
+
+/// The date a day word names: a weekday is the next one (today's name means a week on).
+fn day_date(d: Day, now: i64) -> NaiveDate {
+    let today = local(now).date();
+    match d {
+        Day::Offset(k) => today + Duration::days(k),
+        Day::Weekday(w) => {
+            let ahead = (w.num_days_from_monday() as i64 - today.weekday().num_days_from_monday() as i64).rem_euclid(7);
+            today + Duration::days(if ahead == 0 { 7 } else { ahead })
+        }
+    }
+}
+
+/// Read a day on its own: "today", "tomorrow", "thursday", "fri", "next week".
+pub fn parse_day(text: &str, now: i64) -> Option<NaiveDate> {
+    let lw: Vec<String> = text.split_whitespace().map(norm).collect();
+    let w = match lw.as_slice() {
+        [a] => a.as_str(),
+        [p, a] if matches!(p.as_str(), "on" | "next" | "this") => {
+            if p == "next" && a == "week" {
+                return Some(local(now).date() + Duration::days(7));
+            }
+            a.as_str()
+        }
+        _ => return None,
+    };
+    match w {
+        "today" => Some(day_date(Day::Offset(0), now)),
+        "tomorrow" | "tmrw" | "tmr" => Some(day_date(Day::Offset(1), now)),
+        _ => weekday(w).map(|(d, _)| day_date(Day::Weekday(d), now)),
+    }
 }
 
 /// Read a time on its own ("friday 3pm", "monday morning", "in 2 hours").

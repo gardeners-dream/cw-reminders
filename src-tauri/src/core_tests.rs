@@ -432,3 +432,199 @@ fn new_notes_take_the_least_used_colour() {
     let t = apply_op(&mut st, &json!({ "op": "add", "task": { "title": "New" } }), now).unwrap().unwrap();
     assert_eq!(t.0["color"], json!(2));
 }
+
+#[test]
+fn day_sections() {
+    let mut s = State::default();
+    let now = to_ms(at(16, 10, 0)); // Wed 16 Dec 2026 10:00
+    let ids: Vec<String> = ["One", "Two", "Three", "Four"].iter().map(|t| add(&mut s, t, json!({}), now).unwrap().id().to_string()).collect();
+    let before = s.to_value();
+    let ahead = |s: &State, title: &str, now: i64| s.tasks.iter().find(|t| t.title() == title).unwrap().days_ahead(now);
+
+    // Switching layout changes one setting and nothing else: the order and every note are as they were.
+    apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": "days" } }), now).unwrap();
+    assert_eq!(s.prefs.layout(), "days");
+    assert_eq!(s.to_value()["tasks"], before["tasks"]);
+    assert!(s.tasks.iter().all(|t| t.days_ahead(now) == 0), "everything starts in Today");
+    assert_eq!(s.open_count(now), 4);
+
+    // Dropped into Friday, between nothing: filed under Friday, same place in the one order.
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[1], "day": "2026-12-18" }), now).unwrap();
+    assert_eq!(titles(&s), ["One", "Two", "Three", "Four"]);
+    assert_eq!((ahead(&s, "Two", now), s.tasks[1].0["day"].as_str()), (2, Some("2026-12-18")));
+    assert_eq!(s.open_count(now), 3, "the count is today's");
+    // Dropped into Friday after "Two": only the dragged note moves.
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[0], "day": "2026-12-18", "after": ids[1] }), now).unwrap();
+    assert_eq!(titles(&s), ["Two", "One", "Three", "Four"]);
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[3], "day": "tomorrow", "before": ids[1] }), now).unwrap();
+    assert_eq!(titles(&s), ["Four", "Two", "One", "Three"]);
+    assert_eq!(ahead(&s, "Four", now), 1);
+    // Reordered inside a section (no day given): the day stays.
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[1], "after": ids[0] }), now).unwrap();
+    assert_eq!((titles(&s), ahead(&s, "Two", now)), (vec!["Four", "One", "Two", "Three"], 2));
+    // Back to Today: the day is cleared, not set to today's date.
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[3], "day": null }), now).unwrap();
+    assert!(!s.tasks[0].0.contains_key("day"));
+    assert!(apply_op(&mut s, &json!({ "op": "place", "id": ids[3], "day": "someday maybe" }), now).unwrap_err().contains("Couldn't understand the day"));
+
+    // The days roll over: Friday's notes are tomorrow's on Thursday, today's on Friday, and still today's after.
+    let day = 86_400_000;
+    assert_eq!((ahead(&s, "One", now + day), ahead(&s, "One", now + 2 * day), ahead(&s, "One", now + 5 * day)), (1, 0, 0));
+    assert_eq!((s.open_count(now), s.open_count(now + 2 * day)), (2, 4));
+    // In the other layouts the count is every open note.
+    assert_eq!(State { prefs: with(&s.prefs, json!({ "layout": "list" })), ..s.clone() }.open_count(now), 4);
+
+    // An overdue note is today's whatever its day; a deadline alone doesn't file it anywhere.
+    apply_op(&mut s, &json!({ "op": "update", "id": ids[0], "due": "2026-12-16T09:00" }), now).unwrap();
+    assert_eq!(ahead(&s, "One", now), 0);
+    apply_op(&mut s, &json!({ "op": "update", "id": ids[0], "due": "2026-12-19T09:00" }), now).unwrap();
+    assert_eq!(ahead(&s, "One", now), 2);
+    apply_op(&mut s, &json!({ "op": "update", "id": ids[0], "due": null, "day": "none" }), now).unwrap();
+    assert_eq!(ahead(&s, "One", now), 0);
+
+    // Snoozing hides it as ever; it comes back to Today, at the top.
+    apply_op(&mut s, &json!({ "op": "snooze", "id": ids[1], "until": "tomorrow" }), now).unwrap();
+    assert_eq!(s.tasks.iter().find(|t| t.id() == ids[1]).unwrap().0["day"], "2026-12-18");
+    let woke = wake_due(&mut s, now + day);
+    assert_eq!((woke.len(), s.tasks[0].title(), s.tasks[0].0.contains_key("day")), (1, "Two", false));
+
+    // Typed in the box. A day alone files it under that day, in sight; with a time it waits as before.
+    let p = s.prefs.clone();
+    let read = |t: &str| crate::natural::parse(t, &p, now);
+    assert_eq!((read("Ring Sam thursday").day.as_deref(), read("Ring Sam thursday").at, read("Ring Sam thursday").title.as_str()), (Some("2026-12-17"), None, "Ring Sam"));
+    assert_eq!(read("Order compost tomorrow").day.as_deref(), Some("2026-12-17"));
+    assert_eq!(read("Stock take on fri").day.as_deref(), Some("2026-12-18"));
+    assert_eq!(read("Plan the show next week").day.as_deref(), Some("2026-12-23"));
+    assert_eq!(read("Bins wednesday").day.as_deref(), Some("2026-12-23"), "today's name means a week on");
+    assert_eq!(read("Lunch today").day.as_deref(), Some("2026-12-16"));
+    for timed in ["Ring Sam thursday 3pm", "Chase quote in 2 hours", "Call at 3pm", "Bins every thursday", "Tidy tomorrow morning"] {
+        let r = read(timed);
+        assert!(r.day.is_none() && r.at.is_some(), "{timed}: {r:?}");
+    }
+    let r = read("VAT by friday");
+    assert!(r.day.is_none() && r.at.is_none() && r.due.is_some());
+    // ...and in the other layouts a day alone still snoozes.
+    let list = with(&p, json!({ "layout": "list" }));
+    let r = crate::natural::parse("Ring Sam thursday", &list, now);
+    assert_eq!((r.day, r.at), (None, Some(to_ms(at(17, 8, 0)))));
+    let t = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Ring Sam thursday" }, "parse": true }), now).unwrap().unwrap();
+    assert_eq!((t.title(), t.0["day"].as_str(), t.snooze_until(), t.is_active()), ("Ring Sam", Some("2026-12-17"), None, true));
+    // The box can be aimed at a day; words in the text win over it.
+    let t = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Aimed", "day": "2026-12-19" }, "parse": true }), now).unwrap().unwrap();
+    assert_eq!(t.0["day"], "2026-12-19");
+    let t = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Aimed tomorrow", "day": "2026-12-19" }, "parse": true }), now).unwrap().unwrap();
+    assert_eq!(t.0["day"], "2026-12-17");
+    let n = s.tasks.len();
+    assert!(apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Bad day", "day": "blursday" } }), now).is_err());
+    assert_eq!(s.tasks.len(), n, "a bad day adds nothing");
+
+    // Days for Claude, by name.
+    let d = |v: &str| resolve_day(&json!(v), &p, now).unwrap().map(|d| d.to_string());
+    assert_eq!((d("today"), d("Tomorrow"), d("thursday"), d("fri"), d("2027-01-04")), (Some("2026-12-16".into()), Some("2026-12-17".into()), Some("2026-12-17".into()), Some("2026-12-18".into()), Some("2027-01-04".into())));
+    assert_eq!((d("later"), d("next week"), d("none"), d("")), (Some("2026-12-23".into()), Some("2026-12-23".into()), None, None));
+    assert_eq!(d("friday 3pm"), Some("2026-12-18".into()));
+
+    // A file with an odd day still loads; the note is today's.
+    let odd = State::parse(r#"{"tasks":[{"id":"a","title":"Odd","day":"soon"},{"id":"b","title":"Past","day":"2020-01-01"},{"id":"c","title":"Num","day":7}],"prefs":{"layout":"days"}}"#).unwrap();
+    assert!(odd.tasks.iter().all(|t| t.days_ahead(now) == 0));
+    assert_eq!(odd.to_value()["tasks"][0]["day"], "soon", "kept as found");
+}
+
+#[test]
+fn custom_sections() {
+    let mut s = State::default();
+    let now = to_ms(at(16, 10, 0));
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|t| add(&mut s, t, json!({}), now).unwrap().id().to_string()).collect();
+    let tasks_before = s.to_value()["tasks"].clone();
+    let names = |s: &State| s.prefs.sections().iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    let in_section = |s: &State, name: &str| -> Vec<String> {
+        let list = s.prefs.sections();
+        s.active().filter(|t| list[s.section_index(t, &list)].name == name).map(|t| t.title().to_string()).collect()
+    };
+    let sec = |s: &mut State, v: Value| apply_op(s, &v, now);
+
+    // Switched on: one section holding everything; the notes themselves are untouched.
+    apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": "custom" } }), now).unwrap();
+    assert_eq!(names(&s), ["To do"]);
+    assert_eq!(s.to_value()["tasks"], tasks_before);
+    assert_eq!(in_section(&s, "To do"), ["One", "Two", "Three"]);
+    assert_eq!(s.open_count(now), 3);
+
+    sec(&mut s, json!({ "op": "section", "action": "add", "id": "sec00001", "name": "  Garden   show " })).unwrap();
+    sec(&mut s, json!({ "op": "section", "action": "add", "name": "Office" })).unwrap();
+    assert_eq!(names(&s), ["To do", "Garden show", "Office"]);
+    assert!(sec(&mut s, json!({ "op": "section", "action": "add", "name": "office" })).unwrap_err().contains("already a section"));
+    assert!(sec(&mut s, json!({ "op": "section", "action": "add", "name": "  " })).unwrap_err().contains("needs a name"));
+    sec(&mut s, json!({ "op": "section", "action": "add", "id": "sec00001", "name": "Again" })).unwrap();
+    assert_eq!(names(&s).len(), 3, "a replayed add changes nothing");
+    sec(&mut s, json!({ "op": "section", "action": "add", "name": "Home", "after": "To do" })).unwrap();
+    assert_eq!(names(&s), ["To do", "Home", "Garden show", "Office"]);
+
+    // Dropped into a section, by id; by name too (as Claude does), and a new name makes the section.
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[0], "section": "sec00001" }), now).unwrap();
+    apply_op(&mut s, &json!({ "op": "update", "id": ids[2], "section": "garden SHOW" }), now).unwrap();
+    assert_eq!(in_section(&s, "Garden show"), ["One", "Three"]);
+    apply_op(&mut s, &json!({ "op": "place", "id": ids[2], "before": ids[0] }), now).unwrap();
+    assert_eq!((in_section(&s, "Garden show"), titles(&s)), (vec!["Three".to_string(), "One".into()], vec!["Three", "One", "Two"]));
+    let t = apply_op(&mut s, &json!({ "op": "add", "task": { "title": "Stamps", "section": "Errands" } }), now).unwrap().unwrap();
+    assert_eq!(names(&s), ["To do", "Home", "Garden show", "Office", "Errands"]);
+    assert_eq!(t.section(), s.prefs.sections()[4].id);
+
+    // Rename, move, fold away.
+    sec(&mut s, json!({ "op": "section", "action": "rename", "id": "Errands", "name": "Out and about" })).unwrap();
+    assert!(sec(&mut s, json!({ "op": "section", "action": "rename", "id": "Office", "name": "HOME" })).unwrap_err().contains("already"));
+    sec(&mut s, json!({ "op": "section", "action": "rename", "id": "Office", "name": "office" })).unwrap(); // its own name, recased
+    sec(&mut s, json!({ "op": "section", "action": "collapse", "id": "sec00001", "collapsed": true })).unwrap();
+    assert!(s.prefs.sections()[2].collapsed);
+    // Moving the first section takes the notes that were in it by default along.
+    sec(&mut s, json!({ "op": "section", "action": "move", "id": "To do", "to": "down" })).unwrap();
+    assert_eq!(names(&s), ["Home", "To do", "Garden show", "office", "Out and about"]);
+    assert_eq!((in_section(&s, "To do"), in_section(&s, "Home")), (vec!["Two".to_string()], vec![]));
+    sec(&mut s, json!({ "op": "section", "action": "move", "id": "To do", "to": "top" })).unwrap();
+    assert!(sec(&mut s, json!({ "op": "section", "action": "move", "id": "nope", "to": "up" })).is_err());
+
+    // Deleting a section moves its notes to the first one; nothing is lost.
+    sec(&mut s, json!({ "op": "section", "action": "delete", "id": "sec00001" })).unwrap();
+    assert_eq!(names(&s), ["To do", "Home", "office", "Out and about"]);
+    assert_eq!(in_section(&s, "To do"), ["Three", "One", "Two"]);
+    assert_eq!(s.active_count(), 4);
+    // Deleting the first: the next becomes first and takes them.
+    sec(&mut s, json!({ "op": "section", "action": "delete", "id": "To do" })).unwrap();
+    assert_eq!(in_section(&s, "Home"), ["Three", "One", "Two"]);
+    sec(&mut s, json!({ "op": "section", "action": "delete", "id": "office" })).unwrap();
+    sec(&mut s, json!({ "op": "section", "action": "delete", "id": "Out and about" })).unwrap();
+    assert_eq!(in_section(&s, "Home"), ["Three", "One", "Two", "Stamps"]);
+    assert!(sec(&mut s, json!({ "op": "section", "action": "delete", "id": "Home" })).unwrap_err().contains("last section"));
+
+    // Back to one list: the order is the one order, and the sections wait for next time.
+    apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": "list" } }), now).unwrap();
+    assert_eq!((titles(&s), names(&s)), (vec!["Three", "One", "Two", "Stamps"], vec!["Home".to_string()]));
+
+    // Sections written by a newer version keep their extra fields; a section with no id is ignored.
+    let newer = r#"{"tasks":[{"id":"a","title":"A","section":"gone"}],"prefs":{"layout":"custom","sections":[{"id":"s1","name":"First","icon":"leaf"},{"name":"no id"},{"id":"s2","name":"Second"}]}}"#;
+    let mut n = State::parse(newer).unwrap();
+    assert_eq!(n.section_index(&n.tasks[0], &n.prefs.sections()), 0, "an unknown section means the first");
+    apply_op(&mut n, &json!({ "op": "section", "action": "rename", "id": "s1", "name": "Primary" }), now).unwrap();
+    assert_eq!(n.to_value()["prefs"]["sections"], json!([{ "id": "s1", "name": "Primary", "icon": "leaf" }, { "id": "s2", "name": "Second" }]));
+}
+
+#[test]
+fn a_file_without_sections_is_written_back_as_it_was() {
+    let raw = r#"{"version":1,"tasks":[{"id":"3fa9c1d2","title":"Call the bank","note":"Today 3pm","urgent":true,"source":"claude","color":2,"created":1,"done":false,"snoozeUntil":null,"extra":{"kept":true}}],"prefs":{"mode":"corner","nudges":true,"interval":60,"dailyTime":"09:00","weekends":false,"startHour":8,"endHour":17,"sound":true,"onTop":false,"snap":true,"future":"kept"}}"#;
+    let mut s = State::parse(raw).unwrap();
+    let now = to_ms(at(16, 10, 0));
+    assert_eq!(s.prefs.layout(), "list");
+    wake_due(&mut s, now);
+    escalate_overdue(&mut s, now);
+    assert_eq!(s.to_value(), serde_json::from_str::<Value>(raw).unwrap());
+    // Through every layout and back: the notes are untouched; the only additions are the two settings.
+    for layout in ["days", "custom", "list"] {
+        apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": layout } }), now).unwrap();
+    }
+    let (mut after, before) = (s.to_value(), serde_json::from_str::<Value>(raw).unwrap());
+    assert_eq!(after["tasks"], before["tasks"]);
+    let p = after["prefs"].as_object_mut().unwrap();
+    assert_eq!(p.remove("layout"), Some(json!("list")));
+    assert_eq!(p.remove("sections").unwrap()[0]["name"], "To do");
+    assert_eq!(after["prefs"], before["prefs"]);
+}

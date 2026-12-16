@@ -46,7 +46,10 @@ struct Update {
 struct Inner {
     paths: Paths,
     state: State,
-    undo: Vec<Vec<Task>>,
+    /// Earlier reminders, with the sections as they were (a deleted section comes back too).
+    undo: Vec<(Vec<Task>, Option<Value>)>,
+    /// The date last drawn: at midnight the Days layout and the count move on.
+    today: chrono::NaiveDate,
     last_nudge: Option<i64>,
     update: Update,
     quitting: bool,
@@ -114,7 +117,7 @@ fn broadcast(app: &AppHandle) {
 /// How many are open, on the taskbar button (a small red badge) and in the window's title.
 fn show_count(app: &AppHandle) {
     let Some(w) = window(app) else { return };
-    let open = with(app, |i| i.state.active_count());
+    let open = with(app, |i| i.state.open_count(core::now_ms()));
     let _ = w.set_title(&if open == 0 { "Sticky Reminders".to_string() } else { format!("Sticky Reminders ({open})") });
     // The taskbar badge only when there is a taskbar button; the tray icon always shows the count.
     #[cfg(windows)]
@@ -459,13 +462,18 @@ fn act(app: &AppHandle, op: &Value, user: bool) -> Value {
     let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
     let result = with(app, |i| {
         if kind == "undo" {
-            let prev = i.undo.pop().ok_or("Nothing to undo")?;
-            i.state.tasks = prev;
+            let (tasks, sections) = i.undo.pop().ok_or("Nothing to undo")?;
+            i.state.tasks = tasks;
+            match sections {
+                Some(s) => i.state.prefs.0.insert("sections".into(), s),
+                None => i.state.prefs.0.remove("sections"),
+            };
             return Ok(());
         }
-        let before = i.state.tasks.clone();
+        let before = (i.state.tasks.clone(), i.state.prefs.get("sections").cloned());
         core::apply_op(&mut i.state, op, core::now_ms())?;
-        if user && kind != "prefs" {
+        // Settings, and folding a section away, are not things to undo.
+        if user && kind != "prefs" && op.get("action").and_then(Value::as_str) != Some("collapse") {
             i.undo.push(before);
             if i.undo.len() > 30 {
                 i.undo.remove(0);
@@ -561,7 +569,8 @@ fn tick(app: &AppHandle) {
         let late = core::escalate_overdue(&mut i.state, now);
         (woke, late, core::clear_old_done(&mut i.state, now), i.state.prefs.paused(now))
     });
-    if !woke.is_empty() || !late.is_empty() || cleared > 0 {
+    let new_day = with(app, |i| std::mem::replace(&mut i.today, core::local(now).date()) != core::local(now).date());
+    if !woke.is_empty() || !late.is_empty() || cleared > 0 || new_day {
         persist(app);
         broadcast(app);
     }
@@ -578,7 +587,7 @@ fn tick(app: &AppHandle) {
         let key = core::to_ms(d);
         (i.last_nudge != Some(key)).then(|| {
             i.last_nudge = Some(key);
-            (d, i.state.active_count())
+            (d, i.state.open_count(now))
         })
     });
     if let Some((time, open)) = due {
@@ -826,7 +835,7 @@ fn refresh_tray(app: &AppHandle) {
     let Some(tray) = app.tray_by_id(TRAY) else { return };
     let (open, paused, update) = with(app, |i| {
         let paused = i.state.prefs.paused_until().filter(|p| *p > core::now_ms());
-        (i.state.active_count(), paused, matches!(i.update.state, "available" | "ready"))
+        (i.state.open_count(core::now_ms()), paused, matches!(i.update.state, "available" | "ready"))
     });
     let mut tip = format!("Sticky Reminders · {open} to do");
     if let Some(p) = paused {
@@ -1026,7 +1035,7 @@ fn pause_command(app: AppHandle, until: Option<String>) {
 #[tauri::command]
 fn parse_preview(app: AppHandle, text: String) -> Value {
     let p = with(&app, |i| crate::natural::parse(&text, &i.state.prefs, core::now_ms()));
-    json!({ "title": p.title, "at": p.at, "due": p.due, "repeat": p.repeat })
+    json!({ "title": p.title, "at": p.at, "due": p.due, "repeat": p.repeat, "day": p.day })
 }
 
 /// "Later" on the update banner: leave it until tomorrow.
@@ -1075,6 +1084,7 @@ fn setup(app: &AppHandle, hidden: bool) {
         paths,
         state,
         undo: vec![],
+        today: core::local(core::now_ms()).date(),
         last_nudge: None,
         update: Update::default(),
         quitting: false,

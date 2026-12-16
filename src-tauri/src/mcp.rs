@@ -64,6 +64,90 @@ fn line(t: &Task, number: Option<usize>) -> String {
     out
 }
 
+/// "Thursday 17 Dec" and the like, for a section of the Days layout.
+fn day_heading(ahead: i64, now: i64) -> String {
+    let d = core::local(now).date() + chrono::Duration::days(ahead);
+    match ahead {
+        0 => "Today".into(),
+        1 => format!("Tomorrow ({})", d.format("%a %-d %b")),
+        n if n < core::DAYS_SHOWN => d.format("%A %-d %b").to_string(),
+        _ => "Later".into(),
+    }
+}
+
+/// The open reminders, under their headings when the layout has them. The numbers are
+/// positions in the one priority order (what move_reminder takes), whatever the grouping.
+fn open_lines(s: &State, now: i64) -> String {
+    let open: Vec<(usize, &Task)> = s.active().enumerate().collect();
+    let lines = |keep: &dyn Fn(&Task) -> bool, with_day: bool| -> Vec<String> {
+        open.iter()
+            .filter(|(_, t)| keep(t))
+            .map(|(i, t)| {
+                let mut l = line(t, Some(*i));
+                if let (true, Some(d)) = (with_day, t.day()) {
+                    l += &format!(" · filed under {}", d.format("%a %-d %b"));
+                }
+                l
+            })
+            .collect()
+    };
+    match s.prefs.layout() {
+        "days" => {
+            let mut out = vec!["Laid out by day.".to_string()];
+            for b in 0..=core::DAYS_SHOWN {
+                let l = lines(&|t| t.days_ahead(now).min(core::DAYS_SHOWN) == b, b == core::DAYS_SHOWN);
+                if b == 0 && l.is_empty() {
+                    out.push("Today:\nNothing open.".into());
+                } else if !l.is_empty() {
+                    out.push(format!("{}:\n{}", day_heading(b, now), l.join("\n")));
+                }
+            }
+            out.join("\n\n")
+        }
+        "custom" if !s.prefs.sections().is_empty() => {
+            let list = s.prefs.sections();
+            let mut out = vec!["Laid out in sections.".to_string()];
+            for (n, sec) in list.iter().enumerate() {
+                let l = lines(&|t| s.section_index(t, &list) == n, false);
+                out.push(format!("{}:\n{}", sec.name, if l.is_empty() { "(empty)".to_string() } else { l.join("\n") }));
+            }
+            out.join("\n\n")
+        }
+        _ if open.is_empty() => "Nothing open.".into(),
+        _ => format!("To do:\n{}", lines(&|_| true, false).join("\n")),
+    }
+}
+
+/// ", under Thursday 17 Dec" / ", in Garden show": where a reminder was just filed.
+fn filed(s: &State, t: &Task, a: &Value, now: i64) -> String {
+    let mut out = String::new();
+    if core::truthy(a.get("day")) {
+        out += &match t.day() {
+            Some(d) if t.days_ahead(now) > 0 => format!(", under {}", d.format("%A %-d %b")),
+            _ => ", under Today".into(),
+        };
+    }
+    if core::truthy(a.get("section")) {
+        // The section may be one this change makes, so it is named as asked for.
+        let asked = core::text(a.get("section"));
+        let name = s.find_section(&asked).map_or(asked.trim().to_string(), |i| s.prefs.sections()[i].name.clone());
+        out += &format!(", in {name}");
+    }
+    out
+}
+
+/// A day or section was given but the app isn't laid out that way: say so, once.
+fn layout_note(s: &State, a: &Value) -> String {
+    let layout = s.prefs.layout();
+    if core::truthy(a.get("day")) && layout != "days" {
+        " (The day is kept, and shows once the user picks the Days layout in the app's ⋯ menu.)".into()
+    } else if core::truthy(a.get("section")) && layout != "custom" {
+        " (The section is kept, and shows once the user picks the Sections layout in the app's ⋯ menu.)".into()
+    } else {
+        String::new()
+    }
+}
+
 pub fn tools() -> Value {
     json!([
         { "name": "add_reminder", "description": "Add a reminder to the user's Sticky Reminders desktop app. Use remind_at to make it appear later (it stays hidden until then, then pops up).",
@@ -74,18 +158,22 @@ pub fn tools() -> Value {
             "remind_at": { "type": "string", "description": "Optional: when it should appear (hidden until then). \"HH:MM\" (today, or tomorrow if passed), \"1h\", \"tomorrow\", \"week\", \"friday 3pm\", \"monday morning\", \"in 2 hours\", or ISO 8601 local date-time" },
             "due": { "type": "string", "description": "Optional deadline, same formats as remind_at. The reminder shows now and turns red and moves to the top when it is overdue." },
             "repeat": { "type": "string", "enum": ["daily", "weekdays", "weekly", "monthly"], "description": "Optional: make it recurring. Ticking it off brings it back next time round (weekly/monthly follow remind_at's or due's day; time of day follows them too)." },
+            "day": { "type": "string", "description": "Optional: the day to file it under when the app is laid out by day: \"today\", \"tomorrow\", a day name such as \"thursday\", or a date \"2026-12-20\". It stays in sight under that day (unlike remind_at, which hides it until then)." },
+            "section": { "type": "string", "description": "Optional: the name of the section to put it in when the app is laid out in the user's own sections (list_reminders shows them). A new name makes a new section." },
             "position": { "type": "string", "enum": ["top", "bottom"], "description": "Where in the list. Default top." } },
             "required": ["title"] } },
-        { "name": "list_reminders", "description": "List the user's reminders in priority order, with ids.",
+        { "name": "list_reminders", "description": "List the user's reminders in priority order, with ids. When the app is laid out by day or in the user's own sections, they are grouped under those headings.",
           "inputSchema": { "type": "object", "properties": { "include_done": { "type": "boolean", "description": "Also list completed reminders" } } } },
         { "name": "complete_reminder", "description": "Mark a reminder as done. id can be the id or a unique part of the title.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "undo": { "type": "boolean", "description": "Re-open a completed reminder instead" } }, "required": ["id"] } },
         { "name": "snooze_reminder", "description": "Hide a reminder until a time, when it comes back to the top.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "until": { "type": "string", "description": "\"1h\", \"tomorrow\" (8am), \"week\" (8am in 7 days), \"HH:MM\" or ISO 8601 local date-time" } }, "required": ["id", "until"] } },
-        { "name": "update_reminder", "description": "Change a reminder's title, note, urgency, deadline or repeat.",
+        { "name": "update_reminder", "description": "Change a reminder's title, note, urgency, deadline, repeat, day or section.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "note": { "type": "string" }, "urgent": { "type": "boolean" },
             "due": { "type": "string", "description": "New deadline (same formats as add_reminder), or \"none\" to remove it" },
-            "repeat": { "type": "string", "enum": ["daily", "weekdays", "weekly", "monthly", "none"] } }, "required": ["id"] } },
+            "repeat": { "type": "string", "enum": ["daily", "weekdays", "weekly", "monthly", "none"] },
+            "day": { "type": "string", "description": "Move it to a day (same forms as add_reminder), or \"none\" for today" },
+            "section": { "type": "string", "description": "Move it to the section with this name (a new name makes the section)" } }, "required": ["id"] } },
         { "name": "move_reminder", "description": "Reprioritise: move an open reminder to \"top\", \"bottom\", \"up\", \"down\" or a 1-based position.",
           "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "to": { "type": "string" } }, "required": ["id", "to"] } },
         { "name": "delete_reminder", "description": "Delete a reminder permanently. Prefer complete_reminder unless the user asks to delete.",
@@ -117,6 +205,11 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
             if on("repeat") {
                 task["repeat"] = a["repeat"].clone();
             }
+            for k in ["day", "section"] {
+                if on(k) {
+                    task[k] = a[k].clone();
+                }
+            }
             let position = if a.get("position").and_then(Value::as_str) == Some("bottom") { "bottom" } else { "top" };
             let t = send(json!({ "op": "add", "task": task, "position": position }))?.ok_or("Nothing was added")?;
             let mut when = t.snooze_until().map_or(String::new(), |u| format!(", appearing {}", fmt(u)));
@@ -126,15 +219,16 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
             if let Some(r) = t.repeat() {
                 when += &format!(", repeating {r}");
             }
+            when += &filed(&s, &t, a, now);
             when.push('.');
-            Ok(format!("Added [{}] \"{}\"{when}{ARRIVE}", t.id(), t.title()))
+            Ok(format!("Added [{}] \"{}\"{when}{}{ARRIVE}", t.id(), t.title(), layout_note(&s, a)))
         }
         "list_reminders" => {
-            let open: Vec<String> = s.active().enumerate().map(|(i, t)| line(t, Some(i))).collect();
+            let open = open_lines(&s, now);
             let list = |keep: fn(&Task) -> bool| s.tasks.iter().filter(|t| keep(t)).map(|t| line(t, None)).collect::<Vec<_>>();
             let snoozed = list(|t| !t.done() && t.snooze_until().is_some());
             let done = list(|t| t.done());
-            let mut out = if open.is_empty() { "Nothing open.".to_string() } else { format!("To do:\n{}", open.join("\n")) };
+            let mut out = open;
             if !snoozed.is_empty() {
                 out += &format!("\n\nSnoozed:\n{}", snoozed.join("\n"));
             }
@@ -172,8 +266,14 @@ pub fn call(p: &Paths, name: &str, a: &Value) -> Res<String> {
                     op[k] = if off { Value::Null } else { v.clone() };
                 }
             }
-            send(op)?;
-            Ok(format!("Updated \"{}\".", t.title()))
+            for k in ["day", "section"] {
+                if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+                    op[k] = v.clone();
+                }
+            }
+            let after = send(op)?;
+            let place = after.map_or(String::new(), |t| filed(&s, &t, a, now));
+            Ok(format!("Updated \"{}\"{place}.{}", t.title(), layout_note(&s, a)))
         }
         "move_reminder" => {
             let t = found()?;

@@ -109,6 +109,18 @@ fn claude_can_manage_reminders() {
     let (t, _) = srv.call("list_reminders", json!({ "include_done": true }));
     assert!(t.contains("Existing task") && !t.contains("Later thing") && t.contains("Snoozed:"), "{t}");
 
+    // Days and sections: optional, kept whatever the layout, and the answer says when they don't show yet.
+    assert!(tools[0]["inputSchema"]["properties"]["day"].is_object() && tools[4]["inputSchema"]["properties"]["section"].is_object());
+    assert_eq!(tools[4]["inputSchema"]["required"], json!(["id"]));
+    let (t, err) = srv.call("add_reminder", json!({ "title": "Book the van", "day": "tomorrow" }));
+    assert!(!err && t.contains("\"Book the van\", under ") && t.contains("shows once the user picks the Days layout"), "{t}");
+    let (t, err) = srv.call("add_reminder", json!({ "title": "Nope", "day": "blursday" }));
+    assert!(err && t.contains("Couldn't understand the day"), "{t}");
+    let (t, err) = srv.call("update_reminder", json!({ "id": "van", "section": "Deliveries" }));
+    assert!(!err && t.starts_with("Updated \"Book the van\", in Deliveries.") && t.contains("Sections layout"), "{t}");
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(t.starts_with("To do:\n1. ["), "one list unless a layout is on: {t}");
+
     // The reminders file itself is never touched by the server...
     assert_eq!(std::fs::read(&p.file).unwrap(), saved);
     // ...the app applies the inbox the same way:
@@ -117,9 +129,37 @@ fn claude_can_manage_reminders() {
         let op = op.unwrap();
         core::apply_op(&mut s, &op, core::now_ms()).unwrap_or_else(|e| panic!("{op}: {e}"));
     }
-    assert_eq!(s.tasks.len(), 2);
+    assert_eq!(s.tasks.len(), 3);
     assert!(s.tasks.iter().any(|t| t.title() == "Existing task" && !t.done()));
     assert!(s.tasks.iter().any(|t| t.title() == "Call the accountant" && t.snooze_until().is_some() && t.urgent() && t.source() == "claude"));
+
+    let van = s.tasks.iter().find(|t| t.title() == "Book the van").unwrap();
+    assert_eq!(van.days_ahead(core::now_ms()), 1);
+    assert_eq!(s.prefs.sections().iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["To do", "Deliveries"]);
+    assert_eq!(van.section(), s.prefs.sections()[1].id);
+
+    // With a layout switched on in the app, the list is grouped under its headings.
+    // (The app has applied the changes above and emptied the inbox.)
+    std::fs::remove_dir_all(&p.inbox).unwrap();
+    core::apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": "days" } }), core::now_ms()).unwrap();
+    core::save(&p.file, &s).unwrap();
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(t.starts_with("Laid out by day.\n\nToday:\n") && t.contains("\n\nTomorrow (") && t.contains("Book the van"), "{t}");
+    assert!(t.find("Existing task").unwrap() < t.find("Tomorrow (").unwrap() && t.find("Tomorrow (").unwrap() < t.find("Book the van").unwrap(), "{t}");
+    let (t, err) = srv.call("update_reminder", json!({ "id": "van", "day": "none" }));
+    assert!(!err && t == "Updated \"Book the van\", under Today.", "{t}");
+    let (t, err) = srv.call("add_reminder", json!({ "title": "Far off", "day": "2031-03-04" }));
+    assert!(!err && t.contains(", under Tuesday 4 Mar.") && !t.contains("shows once"), "{t}");
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(!t.contains("Tomorrow (") && t.contains("\n\nLater:\n") && t.contains("Far off · added by Claude · filed under Tue 4 Mar"), "{t}");
+    core::apply_op(&mut s, &json!({ "op": "prefs", "prefs": { "layout": "custom" } }), core::now_ms()).unwrap();
+    core::save(&p.file, &s).unwrap();
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(t.starts_with("Laid out in sections.\n\nTo do:\n") && t.contains("\n\nDeliveries:\n") && t.find("Deliveries:").unwrap() < t.find("Book the van").unwrap(), "{t}");
+    let (t, err) = srv.call("add_reminder", json!({ "title": "Seed order", "section": "deliveries", "position": "bottom" }));
+    assert!(!err && t.contains(", in Deliveries.") && !t.contains("shows once"), "{t}");
+    let (t, _) = srv.call("list_reminders", json!({}));
+    assert!(t.find("Book the van").unwrap() < t.find("Seed order").unwrap() && t.find("Deliveries:").unwrap() < t.find("Seed order").unwrap(), "{t}");
 
     // Protocol edges: unknown method, bad JSON, a batch.
     assert_eq!(srv.rpc("nope/method", json!({}))["error"]["code"], -32601);

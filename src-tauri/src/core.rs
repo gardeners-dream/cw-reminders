@@ -149,6 +149,21 @@ impl Task {
     pub fn repeat(&self) -> Option<&str> {
         self.0.get("repeat").and_then(Value::as_str).filter(|r| REPEATS.contains(r))
     }
+    /// The day it is filed under in the Days layout. None (or a day gone by) means today.
+    pub fn day(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.s("day"), "%Y-%m-%d").ok()
+    }
+    /// Days from today to the day it shows under: 0 for today (no day, a past day, or overdue).
+    pub fn days_ahead(&self, now: i64) -> i64 {
+        if self.overdue(now) {
+            return 0;
+        }
+        self.day().map_or(0, |d| (d - local(now).date()).num_days().max(0))
+    }
+    /// The id of its section in the Sections layout ("" = the first section).
+    pub fn section(&self) -> &str {
+        self.s("section")
+    }
     pub fn overdue(&self, now: i64) -> bool {
         !self.done() && self.due().is_some_and(|d| d <= now)
     }
@@ -249,6 +264,25 @@ impl Prefs {
     pub fn auto_clear(&self) -> bool {
         self.0.get("autoClear") != Some(&Value::Bool(false))
     }
+    /// "list" (one list), "days" (a section per day) or "custom" (the user's own sections).
+    pub fn layout(&self) -> &str {
+        match self.0.get("layout").and_then(Value::as_str) {
+            Some("days") => "days",
+            Some("custom") => "custom",
+            _ => "list",
+        }
+    }
+    /// The user's sections, in order.
+    pub fn sections(&self) -> Vec<Section> {
+        let list = self.0.get("sections").and_then(Value::as_array);
+        list.into_iter()
+            .flatten()
+            .filter_map(|v| {
+                let id = v.get("id")?.as_str().filter(|s| !s.is_empty())?;
+                Some(Section { id: id.to_string(), name: text(v.get("name")), collapsed: truthy(v.get("collapsed")) })
+            })
+            .collect()
+    }
     pub fn interval(&self) -> Interval {
         match self.0.get("interval") {
             Some(Value::String(s)) if s == "daily" => Interval::Daily,
@@ -260,6 +294,17 @@ impl Prefs {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub id: String,
+    pub name: String,
+    pub collapsed: bool,
+}
+
+pub const FIRST_SECTION: &str = "To do";
+/// Days shown by name in the Days layout (today, tomorrow and five more); anything further is "Later".
+pub const DAYS_SHOWN: i64 = 7;
 
 /* ---------- the whole file ---------- */
 
@@ -326,6 +371,69 @@ impl State {
     }
     pub fn active_count(&self) -> usize {
         self.active().count()
+    }
+    /// The number to show on the tray and in pop-ups: every open reminder, or in the Days
+    /// layout the ones for today (the rest have been put off to another day).
+    pub fn open_count(&self, now: i64) -> usize {
+        if self.prefs.layout() == "days" {
+            self.active().filter(|t| t.days_ahead(now) == 0).count()
+        } else {
+            self.active_count()
+        }
+    }
+    /// Index of the section a reminder shows in: its own, or the first.
+    pub fn section_index(&self, t: &Task, sections: &[Section]) -> usize {
+        sections.iter().position(|s| s.id == t.section()).unwrap_or(0)
+    }
+
+    fn set_sections(&mut self, list: &[Section]) {
+        // Keep whatever else is stored on a section (fields from a newer version).
+        let old: Vec<Value> = self.prefs.0.get("sections").and_then(Value::as_array).cloned().unwrap_or_default();
+        let out: Vec<Value> = list
+            .iter()
+            .map(|s| {
+                let mut m = old.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(&s.id)).and_then(Value::as_object).cloned().unwrap_or_default();
+                m.insert("id".into(), Value::from(s.id.clone()));
+                m.insert("name".into(), Value::from(s.name.clone()));
+                if s.collapsed {
+                    m.insert("collapsed".into(), Value::from(true));
+                } else {
+                    m.remove("collapsed");
+                }
+                Value::Object(m)
+            })
+            .collect();
+        self.prefs.0.insert("sections".into(), Value::Array(out));
+    }
+
+    /// The Sections layout always has at least one section.
+    fn ensure_sections(&mut self) -> Vec<Section> {
+        let mut list = self.prefs.sections();
+        if list.is_empty() {
+            list.push(Section { id: new_id(), name: FIRST_SECTION.into(), collapsed: false });
+            self.set_sections(&list);
+        }
+        list
+    }
+
+    /// A section by id or name (case ignored). Returns its index.
+    pub fn find_section(&self, reference: &str) -> Option<usize> {
+        let r = reference.trim();
+        let list = self.prefs.sections();
+        list.iter().position(|s| s.id == r).or_else(|| list.iter().position(|s| s.name.to_lowercase() == r.to_lowercase()))
+    }
+
+    /// The id of the section with this id or name; a new name makes the section.
+    fn section_id(&mut self, reference: &str) -> Res<String> {
+        let mut list = self.ensure_sections();
+        if let Some(i) = self.find_section(reference) {
+            return Ok(list[i].id.clone());
+        }
+        let name = section_name(reference)?;
+        let id = new_id();
+        list.push(Section { id: id.clone(), name, collapsed: false });
+        self.set_sections(&list);
+        Ok(id)
     }
 }
 
@@ -438,6 +546,62 @@ fn parse_iso(s: &str, start_hour: i64) -> Option<i64> {
             Some(t.and_utc().timestamp_millis() - sign * (h * 60 + m) * 60_000)
         }
     }
+}
+
+fn section_name(v: &str) -> Res<String> {
+    let name = clip(v.split_whitespace().collect::<Vec<_>>().join(" ").as_str(), 40);
+    if name.is_empty() {
+        return Err("A section needs a name".into());
+    }
+    Ok(name)
+}
+
+/// The day to file a reminder under: "today", "tomorrow", "thursday", "later", "2026-12-20",
+/// or anything else that reads as a time (its date is used). `None` for "none", "" or null.
+pub fn resolve_day(spec: &Value, prefs: &Prefs, now: i64) -> Res<Option<NaiveDate>> {
+    let shown = text(Some(spec));
+    let s = shown.trim().to_lowercase();
+    if !truthy(Some(spec)) || matches!(s.as_str(), "none" | "off" | "clear") {
+        return Ok(None);
+    }
+    let today = local(now).date();
+    if s == "later" {
+        return Ok(Some(today + Duration::days(DAYS_SHOWN)));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
+        return Ok(Some(d));
+    }
+    if let Some(d) = crate::natural::parse_day(&s, now) {
+        return Ok(Some(d));
+    }
+    resolve_when(spec, prefs, now)
+        .map(|ms| Some(local(ms).date()))
+        .map_err(|_| format!("Couldn't understand the day \"{shown}\". Use today, tomorrow, a day name such as thursday, or a date such as 2026-12-20."))
+}
+
+fn day_value(d: Option<NaiveDate>) -> Value {
+    d.map_or(Value::Null, |d| Value::from(d.format("%Y-%m-%d").to_string()))
+}
+
+/// Set or clear the day and section named in a change (`day`, `section`), if they are there.
+fn file_under(state: &mut State, i: usize, op: &Map<String, Value>, now: i64) -> Res<()> {
+    if let Some(v) = op.get("day") {
+        match resolve_day(v, &state.prefs, now)? {
+            Some(d) => state.tasks[i].set("day", day_value(Some(d))),
+            None => {
+                state.tasks[i].0.remove("day");
+            }
+        }
+    }
+    if let Some(v) = op.get("section") {
+        if truthy(Some(v)) && !matches!(text(Some(v)).trim().to_lowercase().as_str(), "none") {
+            let id = state.section_id(&text(Some(v)))?;
+            state.tasks[i].set("section", Value::from(id));
+        } else {
+            state.tasks[i].0.remove("section");
+        }
+    }
+    Ok(())
 }
 
 /// Turn "1h", "tomorrow", "week", "15:30", an ISO date or a number into a timestamp.
@@ -637,10 +801,18 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                 if let Some(r) = p.repeat {
                     spec.insert("repeat".into(), Value::from(r));
                 }
+                if let Some(d) = p.day {
+                    // "ring Sam thursday" in the Days layout: filed under Thursday.
+                    spec.insert("day".into(), Value::from(d));
+                }
             }
             let task = make_task(&spec, &state.prefs, now, &state.tasks)?;
             if let Some(old) = state.tasks.iter().find(|t| t.id() == task.id()) {
                 return Ok(Some(old.clone())); // replayed op
+            }
+            // Check the day before anything is changed.
+            if let Some(v) = spec.get("day") {
+                resolve_day(v, &state.prefs, now)?;
             }
             let t = &mut state.tasks;
             let at = if op.get("position").and_then(Value::as_str) == Some("top") {
@@ -648,8 +820,9 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
             } else {
                 t.iter().rposition(Task::is_active).map_or(0, |i| i + 1)
             };
-            t.insert(at, task.clone());
-            Ok(Some(task))
+            t.insert(at, task);
+            file_under(state, at, &spec, now)?;
+            Ok(Some(state.tasks[at].clone()))
         }
         "complete" => {
             let i = find(state, id)?;
@@ -728,7 +901,102 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                 let r = repeat_value(Some(v))?;
                 set_repeat(&mut state.tasks[i], r, &prefs, now);
             }
+            // The day and the section: null (or "none") clears them.
+            if let Some(m) = op.as_object() {
+                file_under(state, i, m, now)?;
+            }
             Ok(Some(state.tasks[i].clone()))
+        }
+        "place" => {
+            // Dropped into a section: file it there (`day` or `section`, if given) and put it
+            // just before or after another reminder. Nothing else moves.
+            let i = find(state, id)?;
+            let me = state.tasks[i].id().to_string();
+            let beside = |k: &str| op.get(k).filter(|v| !v.is_null()).map(|v| text(Some(v))).filter(|r| *r != me);
+            let (before, after) = (beside("before"), beside("after"));
+            if let Some(m) = op.as_object() {
+                file_under(state, i, m, now)?;
+            }
+            // Before one reminder, or else after another; with neither, it stays where it is.
+            let beside = before.as_deref().map(|b| (b, 0)).or(after.as_deref().map(|a| (a, 1)));
+            let t = &mut state.tasks;
+            if let Some((other, offset)) = beside.filter(|(o, _)| t.iter().any(|x| x.id() == *o)) {
+                let task = t.remove(i);
+                let j = t.iter().position(|x| x.id() == other).unwrap_or(0) + offset;
+                t.insert(j, task.clone());
+                return Ok(Some(task));
+            }
+            Ok(Some(t[i].clone()))
+        }
+        "section" => {
+            let mut list = state.ensure_sections();
+            let given_name = || section_name(&text(op.get("name")));
+            let taken = |list: &[Section], name: &str, but: Option<usize>| {
+                list.iter().enumerate().any(|(i, s)| Some(i) != but && s.name.to_lowercase() == name.to_lowercase())
+            };
+            let at = |state: &State| state.find_section(&text(id)).ok_or_else(|| format!("No section matches \"{}\"", text(id)));
+            match op.get("action").and_then(Value::as_str).unwrap_or("") {
+                "add" => {
+                    let name = given_name()?;
+                    if taken(&list, &name, None) {
+                        return Err(format!("There is already a section called \"{name}\""));
+                    }
+                    let new = text(id);
+                    if list.iter().any(|s| s.id == new) {
+                        return Ok(None); // replayed
+                    }
+                    let after = op.get("after").and_then(|v| state.find_section(&text(Some(v))));
+                    list.insert(after.map_or(list.len(), |i| i + 1), Section { id: if new.is_empty() { new_id() } else { new }, name, collapsed: false });
+                }
+                "rename" => {
+                    let i = at(state)?;
+                    let name = given_name()?;
+                    if taken(&list, &name, Some(i)) {
+                        return Err(format!("There is already a section called \"{name}\""));
+                    }
+                    list[i].name = name;
+                }
+                "delete" => {
+                    let i = at(state)?;
+                    if list.len() < 2 {
+                        return Err("The last section can't be deleted".into());
+                    }
+                    // Its reminders fall to the first section.
+                    let gone = list.remove(i);
+                    for t in state.tasks.iter_mut().filter(|t| t.section() == gone.id) {
+                        t.0.remove("section");
+                    }
+                }
+                "move" => {
+                    let i = at(state)? as i64;
+                    let last = list.len() as i64 - 1;
+                    let to = text(op.get("to"));
+                    let j = match to.trim() {
+                        "up" => i - 1,
+                        "down" => i + 1,
+                        "top" => 0,
+                        "bottom" => last,
+                        n => n.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or("Unknown position")? as i64 - 1,
+                    }
+                    .clamp(0, last);
+                    // Reminders with no section of their own belong to the first one: give them
+                    // its id before the order changes, so they travel with it.
+                    let first = list[0].id.clone();
+                    let known: Vec<String> = list.iter().map(|s| s.id.clone()).collect();
+                    for t in state.tasks.iter_mut().filter(|t| !known.iter().any(|k| k == t.section())) {
+                        t.set("section", Value::from(first.clone()));
+                    }
+                    let s = list.remove(i as usize);
+                    list.insert(j as usize, s);
+                }
+                "collapse" => {
+                    let i = at(state)?;
+                    list[i].collapsed = truthy(op.get("collapsed"));
+                }
+                other => return Err(format!("Unknown section change {other}")),
+            }
+            state.set_sections(&list);
+            Ok(None)
         }
         "delete" => {
             let i = find(state, id)?;
@@ -786,6 +1054,9 @@ pub fn apply_op(state: &mut State, op: &Value, now: i64) -> Res<Option<Task>> {
                     state.prefs.0.insert(k.clone(), v.clone());
                 }
             }
+            if state.prefs.layout() == "custom" {
+                state.ensure_sections();
+            }
             Ok(None)
         }
         other => Err(format!("Unknown operation {other}")),
@@ -801,6 +1072,8 @@ pub fn wake_due(state: &mut State, now: i64) -> Vec<Task> {
     let (mut woke, rest): (Vec<Task>, Vec<Task>) = std::mem::take(&mut state.tasks).into_iter().partition(due);
     for t in &mut woke {
         t.set_snooze(None);
+        // Back from snooze means back in today's section, whatever day it was filed under.
+        t.0.remove("day");
         t.set("returned", Value::from(now));
     }
     state.tasks = woke.iter().cloned().chain(rest).collect();
