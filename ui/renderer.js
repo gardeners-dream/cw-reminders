@@ -508,7 +508,7 @@ $('f').addEventListener('submit', e => {
   let v = $('inp').value.trim(); if (!v) return;
   const urgent = v.startsWith('!'); if (urgent) v = v.replace(/^!+\s*/, '');
   if (!v) return;
-  $('inp').value = ''; $('when').hidden = true;
+  $('inp').value = ''; $('when').hidden = true; previewSeq++; // (a hint still being worked out is for text that has gone)
   const parse = !keepWords; keepWords = false;
   act({ op: 'add', task: { title: v, urgent, ...(showInto() ? into : {}) }, parse });
 });
